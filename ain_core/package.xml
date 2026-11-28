@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>ain_core</name>
+  <version>0.0.0</version>
+  <description>Point-to-plane matching and fixed-lag smoothing for 3D state estimation.</description>
+  <maintainer email="rottertarmenation.y11.r18@gmail.com">Ryu Yamamoto</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>eigen</depend>
+  <depend>gtsam</depend>
+  <build_depend>libpcl-all-dev</build_depend>
+  <build_export_depend>libpcl-all-dev</build_export_depend>
+  <exec_depend>libpcl-common</exec_depend>
+  <exec_depend>libpcl-kdtree</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

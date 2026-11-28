@@ -1,0 +1,40 @@
+<launch>
+  <arg name="lio_config_path" default="$(find-pkg-share ain_lio)/config/lidar_inertial_odometry.params.yaml"/>
+  <arg name="slam_config_path" default="$(find-pkg-share ain_slam_3d)/config/ain_slam_3d.params.yaml"/>
+  <arg name="points_topic" default="/sensing/lidar/left_upper/pointcloud_raw"/>
+  <arg name="imu_topic" default="/sensing/imu/tamagawa/imu_raw"/>
+  <arg name="map_frame_id" default="map"/>
+  <arg name="odom_frame_id" default="odom"/>
+  <arg name="base_frame_id" default="base_link"/>
+  <arg name="loop_closure_enabled" default="true"/>
+  <arg name="imu_orientation_topic" default=""/>
+  <arg name="wheel_odom_topic" default=""/>
+  <arg name="wheel_speed_stddev" default="0.15"/>
+  <arg name="use_sim_time" default="false"/>
+
+  <node pkg="ain_lio" exec="lidar_inertial_odometry_node" name="lidar_inertial_odometry" output="screen">
+    <remap from="points_raw" to="$(var points_topic)"/>
+    <remap from="imu_raw" to="$(var imu_topic)"/>
+    <param name="wheel_odom_topic" type="str" value="$(var wheel_odom_topic)"/>
+    <param name="wheel_speed_stddev" type="float" value="$(var wheel_speed_stddev)"/>
+    <param from="$(var lio_config_path)"/>
+    <param name="use_local_coordinates" value="true"/>
+    <param name="smoother_type" value="Fixed Lag"/>
+    <param name="map_frame_id" value="$(var odom_frame_id)"/>
+    <param name="base_frame_id" value="$(var base_frame_id)"/>
+    <param name="publish_lio_scan" value="true"/>
+    <param name="publish_tf" value="true"/>
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+  <node pkg="ain_slam_3d" exec="ain_slam_3d" name="ain_slam_3d" output="screen">
+    <remap from="imu_raw" to="$(var imu_topic)"/>
+    <param from="$(var slam_config_path)"/>
+    <param name="map_frame_id" value="$(var map_frame_id)"/>
+    <param name="odom_frame_id" value="$(var odom_frame_id)"/>
+    <param name="base_frame_id" value="$(var base_frame_id)"/>
+    <param name="loop_closure_enabled" value="$(var loop_closure_enabled)"/>
+    <param name="imu_orientation_topic" type="str" value="$(var imu_orientation_topic)"/>
+    <param name="wheel_odom_topic" type="str" value="$(var wheel_odom_topic)"/>
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+</launch>

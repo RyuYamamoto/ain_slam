@@ -1,0 +1,12 @@
+newer-college.* and slam-newer-college.*
+  Visualizations of the Oxford Robotics Institute's Newer College Dataset
+  https://ori-drs.github.io/newer-college-dataset/
+  CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+long-corridor.*
+  CMU AirLab, SubT-MRS Long Corridor
+  https://superodometry.com/datasets#downloads
+
+aggressive-spin.*
+  UCLA VECTR Lab, DLIO test data
+  https://github.com/vectr-ucla/direct_lidar_inertial_odometry#test-data

@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.5)
+project(ain_lio)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(TBB REQUIRED)
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+find_package(GTSAM REQUIRED CONFIG)
+find_package(GTSAM_UNSTABLE REQUIRED CONFIG)
+find_package(Sophus REQUIRED CONFIG)
+find_package(ament_cmake_auto REQUIRED)
+ament_auto_find_build_dependencies()
+find_package(rosidl_default_generators REQUIRED)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/LioScan.msg"
+  DEPENDENCIES std_msgs geometry_msgs sensor_msgs
+)
+rosidl_get_typesupport_target(lio_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
+ament_export_dependencies(rosidl_default_runtime)
+
+include_directories(include ${PCL_INCLUDE_DIRS})
+
+ament_auto_add_library(ain_lio_component SHARED
+  src/ain_lio_node.cpp
+  src/ain_lio.cpp
+  src/optimization.cpp
+  src/map_manager.cpp
+)
+set_target_properties(ain_lio_component PROPERTIES OUTPUT_NAME ${PROJECT_NAME})
+
+rclcpp_components_register_node(ain_lio_component
+  PLUGIN "AinLioNode"
+  EXECUTABLE lidar_inertial_odometry_node
+  EXECUTOR MultiThreadedExecutor
+)
+
+target_link_libraries(
+  ain_lio_component ${PCL_LIBRARIES} TBB::tbb OpenMP::OpenMP_CXX gtsam gtsam_unstable Sophus::Sophus
+  "${lio_typesupport}")
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_lidar_inertial_odometry test/test_lidar_inertial_odometry.cpp)
+  target_include_directories(test_lidar_inertial_odometry PRIVATE src)
+  target_compile_definitions(test_lidar_inertial_odometry PRIVATE
+    LIO_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/lidar_inertial_odometry.params.yaml")
+  target_link_libraries(test_lidar_inertial_odometry
+    ain_lio_component ain_core::ain_core)
+endif()
+
+option(BUILD_REGISTRATION_BENCHMARK "Build the fixed-input registration benchmark" OFF)
+if(BUILD_REGISTRATION_BENCHMARK)
+  find_package(small_gicp QUIET CONFIG)
+  add_executable(lio_registration_benchmark benchmark/registration.cpp)
+  target_include_directories(lio_registration_benchmark PRIVATE src)
+  target_link_libraries(lio_registration_benchmark
+    ain_lio_component ain_core::ain_core)
+  if(small_gicp_FOUND)
+    target_compile_definitions(lio_registration_benchmark PRIVATE LIO_WITH_SMALL_GICP)
+    target_link_libraries(lio_registration_benchmark small_gicp::small_gicp)
+  endif()
+endif()
+
+ament_auto_package(INSTALL_TO_SHARE launch rviz config)

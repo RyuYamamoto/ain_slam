@@ -1,0 +1,47 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Global Map
+      Enabled: true
+      Alpha: 0.65
+      Color Transformer: FlatColor
+      Color: 175; 190; 205
+      Size (Pixels): 2
+      Style: Points
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Value: /global_map
+    - Class: rviz_default_plugins/Path
+      Name: Global Path
+      Enabled: true
+      Color: 255; 170; 30
+      Line Style: Billboards
+      Line Width: 0.35
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Value: /global_path
+  Enabled: true
+  Global Options:
+    Background Color: 20; 25; 30
+    Fixed Frame: map
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Angle: 0.7853981633974483
+      Scale: 4.6
+      Target Frame: map
+      X: 102
+      Y: 70
+Window Geometry:
+  Width: 1600
+  Height: 900

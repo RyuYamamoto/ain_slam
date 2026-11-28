@@ -1,0 +1,4 @@
+/os1_cloud_node/points:
+  reliability: reliable
+  history: keep_last
+  depth: 10

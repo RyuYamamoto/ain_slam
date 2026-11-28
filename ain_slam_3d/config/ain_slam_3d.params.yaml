@@ -1,0 +1,10 @@
+/**:
+  ros__parameters:
+    translation_threshold: 1.0
+    rotation_threshold: 12.0 # deg
+    loop_search_radius: 8.0
+    loop_min_travel: 25.0
+    loop_min_age_s: 20.0
+    map_voxel_size: 0.20
+    map_publish_period_s: 5.0
+    map_max_voxels: 1500000
