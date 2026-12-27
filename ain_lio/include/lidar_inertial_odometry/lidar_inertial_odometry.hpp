@@ -43,9 +43,9 @@ public:
     double max_pose_correction_rotation{std::numbers::pi / 12.0};
     SmootherType smoother_type{SmootherType::FactorGraph};
     double point_to_plane_min_information{1.0};
-    double point_to_plane_min_information_ratio{0.1};
+    double point_to_plane_min_information_ratio{0.03};
     bool point_to_plane_balance_support{false};
-    bool use_parallel_wall_heading{false};
+    bool use_parallel_wall_heading{true};
     bool compensate_imu_rotation{false};
   };
 

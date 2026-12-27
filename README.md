@@ -37,7 +37,10 @@ At 2× input speed, LIO published no pose for 50 scans after initialization.
 
 [![Tracking view and full trajectory of SubT-MRS Long Corridor](docs/demos/long-corridor.gif)](docs/demos/long-corridor.mp4)
 
-LiDAR constraints are weak along the corridor axis.
+LiDAR constraints are weak along the corridor axis. Fixed Lag uses parallel walls
+to constrain heading by default when both sides are consistently observed and
+agree with the IMU. Set `use_parallel_wall_heading: false` to disable it.
+The demo also retains up to 512 keyframes for revisits, which increases memory use.
 
 <details>
 <summary>Corridor settings</summary>

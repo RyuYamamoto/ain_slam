@@ -74,6 +74,34 @@ private:
   }
 };
 
+TEST_F(LioNode, UsesTheEstimatorInformationRatioUnlessOverridden)
+{
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH});
+  options.append_parameter_override("use_local_coordinates", true);
+  const auto ratio = [&] {
+      const auto node = std::make_shared<AinLioNode>(options);
+      return node->get_parameter("point_to_plane_min_information_ratio").as_double();
+    };
+  EXPECT_DOUBLE_EQ(ratio(), AinLio::LioConfig{}.point_to_plane_min_information_ratio);
+  options.append_parameter_override("point_to_plane_min_information_ratio", 0.1);
+  EXPECT_DOUBLE_EQ(ratio(), 0.1);
+}
+
+TEST_F(LioNode, EnablesParallelWallHeadingUnlessExplicitlyDisabled)
+{
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH});
+  options.append_parameter_override("use_local_coordinates", true);
+  const auto enabled = [&options] {
+      const auto node = std::make_shared<AinLioNode>(options);
+      return node->get_parameter("use_parallel_wall_heading").as_bool();
+    };
+  EXPECT_TRUE(enabled());
+  options.append_parameter_override("use_parallel_wall_heading", false);
+  EXPECT_FALSE(enabled());
+}
+
 TEST_F(LioNode, ReplayCanRequestReliableScansAndAllImuSamplesOnRemappedTopics)
 {
   rclcpp::NodeOptions options;
@@ -1215,6 +1243,35 @@ TEST(PointToPlane, DetectsObservableDirectionsInPlaneHallwayAndCorner)
     -raw_jacobian.transpose() * raw, 1e-7));
 }
 
+TEST(PointToPlane, RetainsLongitudinalMotionSupportedByAnOffCenterEndWall)
+{
+  const auto map = plane_cloud({1, 2});
+  const gtsam::Pose3 prediction(gtsam::Rot3::Yaw(0.4), {0.05, 0.0, 0.0});
+  const gtsam::Pose3 truth(prediction.rotation(), gtsam::Point3::Zero());
+  const auto observe = [&] {
+      PointCloud scan;
+      pcl::transformPointCloud(*map, scan, truth.inverse().matrix());
+      return match_planes(scan, map, prediction);
+    };
+  const gtsam::Vector6 correction = prediction.localCoordinates(truth);
+  const auto hallway = observe();
+  ASSERT_EQ(hallway.rank(), 5);
+  EXPECT_LT((hallway.directions.transpose() * correction).norm(), 1e-8);
+
+  for (int i = -1; i <= 1; ++i) {
+    for (int j = -1; j <= 1; ++j) {
+      map->emplace_back(4.0f, 1.0f + 0.16f * i, 0.16f * j, 1.0f);
+    }
+  }
+  const auto corner = observe();
+  ASSERT_EQ(corner.rank(), 6) << corner.translation_information_ratios.transpose();
+  const lio::PointToPlaneFactor factor(X(1), corner);
+  gtsam::Matrix jacobian;
+  const auto error = factor.evaluateError(prediction, jacobian);
+  EXPECT_GT(error.norm(), 1.0);
+  EXPECT_LT((error + jacobian * correction).norm(), 1e-4);
+}
+
 TEST(PointToPlane, BalancesRepeatedCorrespondencesToSharedMapPoints)
 {
   const auto corner = plane_cloud({0, 1, 2});
@@ -1265,6 +1322,58 @@ TEST(PointToPlane, TracksHeadingOnlyWhenBothParallelWallsAreObserved)
   }
   tracker.update(2.8, gtsam::Rot3(), walls);
   EXPECT_FALSE(walls.wall_heading);
+}
+
+TEST(PointToPlane, WallHeadingSeparatesMapYawErrorFromLateralMotion)
+{
+  for (const double shift : {0.0, 0.04}) {
+    lio::PointToPlaneObservation observation{};
+    observation.directions = gtsam::Matrix66::Identity();
+    observation.wall_heading = lio::WallHeadingObservation{
+      gtsam::Vector3::UnitX(), gtsam::Vector3::UnitY()};
+    for (double y : {-2.0, 2.0}) {
+      for (int i = 0; i < 50; ++i) {
+        const double x = 1.0 + 0.2 * i;
+        const gtsam::Point3 point(x, y, 0.0);
+        const gtsam::Point3 center(x, y + shift + 0.01 * x, 0.0);
+        observation.residuals.push_back({point, center, gtsam::Vector3::UnitY(), 20.0});
+      }
+    }
+    const lio::PointToPlaneFactor factor(X(1), observation);
+    gtsam::Matrix jacobian;
+    const auto error = factor.evaluateError(gtsam::Pose3(), jacobian);
+    const auto lateral = jacobian.col(4);
+    ASSERT_GT(lateral.squaredNorm(), 0.0);
+    EXPECT_NEAR(-lateral.dot(error) / lateral.squaredNorm(), shift, 1e-10);
+    double sum = 0.0;
+    double squared_sum = 0.0;
+    for (const auto & residual : observation.residuals) {
+      sum += residual.point.x();
+      squared_sum += residual.point.x() * residual.point.x();
+    }
+    const double information = 400.0 * (observation.residuals.size() - sum * sum / squared_sum);
+    EXPECT_NEAR(lateral.squaredNorm(), information, 1e-8);
+  }
+}
+
+TEST(PointToPlane, WallHeadingDoesNotConstrainLateralMotionAtASingleLeverArm)
+{
+  lio::PointToPlaneObservation observation{};
+  observation.directions = gtsam::Matrix66::Identity();
+  observation.wall_heading = lio::WallHeadingObservation{
+    gtsam::Vector3::UnitX(), gtsam::Vector3::UnitY()};
+  for (const double y : {-2.0, 2.0}) {
+    const gtsam::Point3 point(4.0, y, 0.0);
+    observation.residuals.push_back({point, point, gtsam::Vector3::UnitY(), 1.0});
+  }
+  const gtsam::Point3 front(8.0, 0.0, 0.0);
+  observation.residuals.push_back({front, front, gtsam::Vector3::UnitX(), 1.0});
+  const lio::PointToPlaneFactor factor(X(1), observation);
+  gtsam::Matrix jacobian;
+  factor.evaluateError(gtsam::Pose3(), jacobian);
+  EXPECT_NEAR(jacobian.col(4).norm(), 0.0, 1e-12);
+  EXPECT_NEAR(jacobian.col(3).norm(), 1.0, 1e-12);
+  EXPECT_GT(jacobian.col(2).norm(), 0.0);
 }
 
 TEST(PointToPlane, ReplacesMapYawWithWallHeading)
