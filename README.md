@@ -25,6 +25,8 @@ ros2 launch ain_lio lidar_inertial_odometry.launch.xml
 
 Set the [sensor topic remaps](ain_lio/launch/lidar_inertial_odometry.launch.xml) and publish the static transforms from `base_frame_id` to the sensor frames. See the [LIO configuration](ain_lio/config/lidar_inertial_odometry.params.yaml).
 
+[Use LIO in a standalone C++ application](ain_lio/examples/standalone/README.md)
+
 ### Odometry demos
 
 #### Newer College 01
