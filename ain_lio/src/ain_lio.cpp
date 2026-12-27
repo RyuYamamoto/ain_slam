@@ -357,13 +357,22 @@ InputBuffer::InputBuffer(const double max_imu_gap) : max_imu_gap_(max_imu_gap)
 
 void InputBuffer::push(sensor_type::Lidar scan)
 {
+  if (!scan.raw_points || scan.raw_points->empty()) {
+    throw std::invalid_argument("empty LiDAR scan");
+  }
+  if (!scan.time_offsets.empty() && scan.time_offsets.size() != scan.raw_points->size()) {
+    throw std::invalid_argument("LiDAR point and time offset counts differ");
+  }
   const auto stamp = seconds(scan.stamp_ns);
   double begin = stamp;
   double end = stamp;
-  if (!scan.time_offsets.empty()) {
-    const auto [min, max] = std::ranges::minmax(scan.time_offsets);
-    begin += std::min(0.0, min);
-    end += std::max(0.0, max);
+  for (const double offset : scan.time_offsets) {
+    if (!std::isfinite(offset)) {
+      throw std::invalid_argument("non-finite LiDAR point time offset");
+    }
+    const double time = stamp + offset;
+    begin = std::min(begin, time);
+    end = std::max(end, time);
   }
   std::scoped_lock lock(mutex_);
   if (scans_.size() == 20) {

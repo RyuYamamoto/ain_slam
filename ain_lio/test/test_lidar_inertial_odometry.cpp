@@ -41,6 +41,7 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -434,6 +435,21 @@ TEST(PointTime, RejectsMalformedPointLayoutBeforePclConversion)
   cloud.row_step = 19;
   cloud.data.resize(cloud.height * cloud.row_step);
   EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
+}
+
+TEST_F(AinLioTest, RejectsMalformedScansBeforeNotifyingTheConsumer)
+{
+  int notifications = 0;
+  AinLio lio(config(), true, false, {}, [&notifications] {++notifications;});
+  EXPECT_THROW(lio.insert_points({0, {}, nullptr}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {}, std::make_unique<PointCloud>()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0}, points()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0, 0.01, 0.02}, points()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0, std::numeric_limits<double>::quiet_NaN()}, points()}),
+    std::invalid_argument);
+  EXPECT_EQ(notifications, 0);
+  lio.insert_points({0, {}, points()});
+  EXPECT_EQ(notifications, 1);
 }
 
 TEST(InputBuffer, WaitsForTailAndKeepsOverlappingHistory)
