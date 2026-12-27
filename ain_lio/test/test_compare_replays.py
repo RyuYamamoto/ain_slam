@@ -1,10 +1,12 @@
 import json
 
 from geometry_msgs.msg import PoseStamped
+import numpy as np
 import pytest
 from rclpy.serialization import serialize_message
 from sensor_msgs.msg import Imu
 
+import compare_oss
 import compare_replays
 
 
@@ -140,3 +142,97 @@ def test_legacy_imu_headers_are_compared_only_for_full_replay(replay):
     log = "imu_header 100\nIMU gap inside LiDAR scan 2000000000\n"
     assert replay(log, imu=[100])["imu_stamps_match"] is True
     assert replay(log, duration=1.5, imu=[100, 101])["imu_stamps_match"] is None
+
+
+def test_oss_uses_pose_publication_only_when_slam_output_is_enabled():
+    log = "scan_published 1000000000 publish_ms=2\nlio_scan_published 1000000000 depth=1"
+    assert compare_oss.associations("ain", log) == [(10**9, 10**9, 10**9)]
+
+
+def test_oss_keeps_input_and_estimation_times_separate_at_nanosecond_precision():
+    assert compare_oss.associations(
+        "fast", "fastlio_scan 1583836591.382579565 1583836591477586030 108.999286"
+    ) == [(1583836591477586030, 1583836591382579565, 1583836591477586030)]
+    assert compare_oss.associations(
+        "dlio", "dlio_scan 1583836594282835456 median_stamp=1583836594.318897963"
+    ) == [(1583836594282835456, 1583836594282835456, 1583836594318897963)]
+
+
+def test_oss_does_not_bridge_missing_scans_or_extrapolate():
+    ts = 1583836591382579565 + np.array([0, 100, 300]) * 10**6
+    query = ts[0] + np.array([-1, 0, 50, 100, 200, 300, 301]) * 10**6
+    poses = np.zeros((3, 7))
+    poses[:, 0] = [0, 1, 3]
+    poses[:, 6] = 1.
+    valid, result = compare_oss.interpolate(ts, poses, query)
+    assert valid.tolist() == [False, True, True, True, False, True, False]
+    assert result[valid, 0].tolist() == [0., 0.5, 1., 3.]
+
+
+def test_oss_reports_missing_input_and_rejects_a_pose_recording_gap(tmp_path, monkeypatch):
+    (tmp_path / "run.json").write_text(json.dumps({
+        "lio_alive_after_drain": True, "player": 0, "lio": 0, "recorder": 0,
+        "pose_origin": "base",
+    }))
+    headers = np.arange(10, 15) * 10**8
+    records = []
+    log = []
+    for t in headers[[1, 3]]:
+        pose = PoseStamped()
+        pose.header.stamp.sec, pose.header.stamp.nanosec = divmod(int(t), 10**9)
+        pose.pose.orientation.w = 1.
+        records.append(("/pose_stamped", serialize_message(pose), 0))
+        log.append(f"scan_published {t} steady_ns=5")
+    (tmp_path / "lio.log").write_text("\n".join(log))
+    monkeypatch.setattr(compare_oss, "read_bag", lambda directory, topics: records)
+    ext = (compare_replays.Rotation.identity(), np.array([0.1, 0., 0.]))
+    _, poses, stats = compare_oss.read_run("ain", tmp_path, headers, ext)
+    np.testing.assert_allclose(poses[:, 0], 0.1)
+    assert stats["first"] == 1
+    assert stats["missing_ns"] == [1200000000, 1400000000]
+    records.pop()
+    with pytest.raises(ValueError, match="recorded pose sequence"):
+        compare_oss.read_run("ain", tmp_path, headers, ext)
+
+
+@pytest.mark.parametrize("field,value,error", [
+    ("player", None, "replay failed"),
+    ("pose_origin", "base", "pose origin"),
+])
+def test_oss_rejects_incomplete_status_or_mislabeled_dlio_origin(tmp_path, field, value, error):
+    run = dict(lio_alive_after_drain=True, player=0, lio=0, recorder=0, pose_origin="lidar")
+    run[field] = value
+    (tmp_path / "run.json").write_text(json.dumps(run))
+    with pytest.raises(ValueError, match=error):
+        compare_oss.read_run("dlio", tmp_path, np.array([0, 10**8]), None)
+
+
+def test_oss_rejects_a_median_outside_the_scan(tmp_path):
+    (tmp_path / "run.json").write_text(json.dumps({
+        "lio_alive_after_drain": True, "player": 0, "lio": 0, "recorder": 0,
+        "pose_origin": "lidar",
+    }))
+    (tmp_path / "lio.log").write_text(
+        "dlio_scan 0 median_stamp=1.05\ndlio_scan 100000000 median_stamp=1.15")
+    with pytest.raises(ValueError, match="outside"):
+        compare_oss.read_run("dlio", tmp_path, np.array([0, 10**8]), None)
+
+
+def test_oss_marks_missing_ground_truth_provisional(monkeypatch):
+    headers = np.arange(180) * 10**8
+    xyz = np.array([np.arange(180), np.sin(np.arange(180)), np.zeros(180)]).T
+    poses = np.column_stack([xyz, np.tile([0., 0., 0., 1.], (180, 1))])
+    truth = dict(zip(headers, poses))
+
+    def read_run(kind, folder, stamps, extrinsic):
+        return headers, poses, dict(missing_ns=[], late_start=False)
+
+    monkeypatch.setattr(compare_oss, "read_run", read_run)
+    runs = dict(ain=None, fast=None, dlio=None)
+    ext = (compare_replays.Rotation.identity(), np.array([0.1, 0., 0.]))
+    assert not compare_oss.compare(headers, ext, truth, runs)["provisional"]
+    del truth[headers[50]]
+    result = compare_oss.compare(headers, ext, truth, runs)
+    assert result["provisional"]
+    assert result["missing_gt_ns"] == [int(headers[50])]
+    assert result["common_samples"] == result["expected_samples"] - 1
