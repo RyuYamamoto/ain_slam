@@ -731,13 +731,14 @@ public:
         }
       }
     }
+    const auto update_start = MapManager::Clock::now();
     const bool map_matched = matched_map_from_base.has_value();
     if (!map_matched) {
       wall_heading_ = {};
     }
     if (scan->imu_gap) {
       if (!map_matched) {
-        if (!withholding_) {
+        if (!withholding_ || timing_) {
           std::fprintf(stderr, "IMU gap: relocalization failed at %lld; withholding odometry\n",
             static_cast<long long>(stamp_ns));
         }
@@ -769,6 +770,11 @@ public:
     state_stamp_ = stamp;
     last_map_from_base_ = map_from_base;
     const auto request_start = MapManager::Clock::now();
+    if (timing_) {
+      std::fprintf(stderr, "estimator_timing %lld update_ms=%.6f\n",
+        static_cast<long long>(stamp_ns),
+        lio::milliseconds(match.update_duration + (request_start - update_start)));
+    }
     if (map_matched) {
       target_matched_ = true;
       last_lidar_stamp_ = stamp;
@@ -796,7 +802,7 @@ public:
         point_to_plane ? estimator_->window_size() : 0);
     }
     if (!map_matched && !within_map_loss_limit) {
-      if (!withholding_) {
+      if (!withholding_ || timing_) {
         std::fprintf(stderr, "IMU-only publish interval exceeded at %lld; withholding odometry\n",
           static_cast<long long>(stamp_ns));
       }
@@ -835,6 +841,7 @@ private:
     std::optional<Eigen::Matrix4d> map_from_base;
     std::optional<lio::PointToPlaneObservation> point_to_plane;
     MapManager::Clock::duration align_duration{};
+    MapManager::Clock::duration update_duration{};
   };
 
   ScanMatch match_scan(
@@ -847,6 +854,7 @@ private:
       auto fallback =
         match_local_map(*previous_target_, scan, stamp, source, predicted_map_from_base, true);
       fallback.align_duration += match.align_duration;
+      fallback.update_duration += match.update_duration;
       if (fallback.map_from_base) {
         if (timing_) {
           std::fprintf(stderr, "map_fallback %lld map=%lld rejected_map=%lld\n",
@@ -858,6 +866,7 @@ private:
         match = std::move(fallback);
       } else {
         match.align_duration = fallback.align_duration;
+        match.update_duration = fallback.update_duration;
       }
     }
     if (match.map_from_base) {
@@ -923,6 +932,7 @@ private:
       if (match.point_to_plane->wall_heading) {
         saved_directions = match.point_to_plane->directions;
       }
+      const auto update_start = MapManager::Clock::now();
       match.map_from_base = estimator_->update(
         stamp, predicted_map_from_base, *match.point_to_plane, max_translation, max_rotation,
         scan.imu_gap, minimum_rank, scan.wheel_travel);
@@ -934,6 +944,7 @@ private:
           scan.imu_gap, minimum_rank, scan.wheel_travel);
         wall_trial = {};
       }
+      match.update_duration = MapManager::Clock::now() - update_start;
       if (match.map_from_base) {
         wall_heading_ = scan.imu_gap || require_full_rank ? lio::ParallelWallHeading{} : wall_trial;
         if (timing_ && match.point_to_plane->wall_heading) {

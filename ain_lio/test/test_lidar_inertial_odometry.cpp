@@ -28,66 +28,6 @@
 
 #include <Eigen/Eigenvalues>
 
-class LioNode : public testing::Test
-{
-  void SetUp() override
-  {
-    const char * args[]{"test_lio_node", "--ros-args", "--disable-external-lib-logs"};
-    rclcpp::init(3, args);
-  }
-
-  void TearDown() override
-  {
-    rclcpp::shutdown();
-  }
-};
-
-TEST_F(LioNode, ScanReliabilityCanBeOverriddenOnTheRemappedTopic)
-{
-  rclcpp::NodeOptions options;
-  options.arguments(
-    {"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "points_raw:=/lidar/points"});
-  options.append_parameter_override("use_local_coordinates", true);
-  const auto check = [&options](rclcpp::ReliabilityPolicy expected) {
-      const auto node = std::make_shared<AinLioNode>(options);
-      const auto endpoints = node->get_subscriptions_info_by_topic("/lidar/points");
-      ASSERT_EQ(endpoints.size(), 1u);
-      EXPECT_EQ(endpoints.front().qos_profile().reliability(), expected);
-    };
-  check(rclcpp::ReliabilityPolicy::BestEffort);
-  options.append_parameter_override(
-    "qos_overrides./lidar/points.subscription.reliability", std::string{"reliable"});
-  check(rclcpp::ReliabilityPolicy::Reliable);
-}
-
-TEST_F(LioNode, SlamOutputsAreOptInWithoutReplacingExistingPublishers)
-{
-  rclcpp::NodeOptions options;
-  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH});
-  options.append_parameter_override("use_local_coordinates", true);
-  const auto default_node = std::make_shared<AinLioNode>(options);
-  EXPECT_FALSE(default_node->get_parameter("publish_lio_scan").as_bool());
-  EXPECT_FALSE(default_node->get_parameter("publish_tf").as_bool());
-  const auto own_topics = [](const auto & node) {
-      return node->get_node_graph_interface()->get_publisher_names_and_types_by_node(
-        node->get_name(), node->get_namespace());
-    };
-  EXPECT_TRUE(own_topics(default_node).contains("/pose_stamped"));
-  EXPECT_TRUE(own_topics(default_node).contains("/deskew_scan"));
-  EXPECT_FALSE(own_topics(default_node).contains("/lio_scan"));
-  EXPECT_FALSE(own_topics(default_node).contains("/tf"));
-  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "__node:=lio_with_slam"});
-  options.append_parameter_override("publish_lio_scan", true);
-  options.append_parameter_override("publish_tf", true);
-  const auto slam_node = std::make_shared<AinLioNode>(options);
-  EXPECT_TRUE(own_topics(slam_node).contains("/pose_stamped"));
-  EXPECT_TRUE(own_topics(slam_node).contains("/deskew_scan"));
-  EXPECT_TRUE(own_topics(slam_node).contains("/tf"));
-  const auto topics = own_topics(slam_node);
-  ASSERT_TRUE(topics.contains("/lio_scan"));
-  EXPECT_EQ(topics.at("/lio_scan"), std::vector<std::string>{"ain_lio/msg/LioScan"});
-}
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -102,6 +42,100 @@ TEST_F(LioNode, SlamOutputsAreOptInWithoutReplacingExistingPublishers)
 #include <string>
 #include <thread>
 #include <vector>
+
+class LioNode : public testing::Test
+{
+protected:
+  static bool wait_for_graph(rclcpp::Node & node, const auto & ready)
+  {
+    const auto event = node.get_graph_event();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ready()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return ready();
+      }
+      node.wait_for_graph_change(event, deadline - now);
+      event->check_and_clear();
+    }
+    return true;
+  }
+
+private:
+  void SetUp() override
+  {
+    const char * args[]{"test_lio_node", "--ros-args", "--disable-external-lib-logs"};
+    rclcpp::init(3, args);
+  }
+
+  void TearDown() override
+  {
+    rclcpp::shutdown();
+  }
+};
+
+TEST_F(LioNode, ReplayCanRequestReliableScansAndAllImuSamplesOnRemappedTopics)
+{
+  rclcpp::NodeOptions options;
+  options.arguments(
+    {"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "points_raw:=/lidar/points",
+      "-r", "imu_raw:=/sensor/imu"});
+  options.append_parameter_override("use_local_coordinates", true);
+  const auto check = [&options](rclcpp::ReliabilityPolicy expected, const std::string & history) {
+      const auto node = std::make_shared<AinLioNode>(options);
+      const auto matches = [&](const char * topic) {
+          const auto endpoints = node->get_subscriptions_info_by_topic(topic);
+          return endpoints.size() == 1 && endpoints.front().qos_profile().reliability() == expected;
+        };
+      ASSERT_TRUE(wait_for_graph(*node, [&] {
+        return matches("/lidar/points") && matches("/sensor/imu");
+      }));
+      EXPECT_EQ(node->get_parameter("qos_overrides./sensor/imu.subscription.history").as_string(),
+        history);
+    };
+  check(rclcpp::ReliabilityPolicy::BestEffort, "keep_last");
+  options.append_parameter_override(
+    "qos_overrides./lidar/points.subscription.reliability", std::string{"reliable"});
+  options.append_parameter_override(
+    "qos_overrides./sensor/imu.subscription.reliability", std::string{"reliable"});
+  options.append_parameter_override(
+    "qos_overrides./sensor/imu.subscription.history", std::string{"keep_all"});
+  check(rclcpp::ReliabilityPolicy::Reliable, "keep_all");
+}
+
+TEST_F(LioNode, SlamOutputsAreOptInWithoutReplacingExistingPublishers)
+{
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH});
+  options.append_parameter_override("use_local_coordinates", true);
+  const auto default_node = std::make_shared<AinLioNode>(options);
+  EXPECT_FALSE(default_node->get_parameter("publish_lio_scan").as_bool());
+  EXPECT_FALSE(default_node->get_parameter("publish_tf").as_bool());
+  const auto own_topics = [](const auto & node) {
+      return node->get_node_graph_interface()->get_publisher_names_and_types_by_node(
+        node->get_name(), node->get_namespace());
+    };
+  ASSERT_TRUE(wait_for_graph(*default_node, [&] {
+    const auto topics = own_topics(default_node);
+    return topics.contains("/pose_stamped") && topics.contains("/deskew_scan");
+  }));
+  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "__node:=lio_with_slam"});
+  options.append_parameter_override("publish_lio_scan", true);
+  options.append_parameter_override("publish_tf", true);
+  const auto slam_node = std::make_shared<AinLioNode>(options);
+  ASSERT_TRUE(wait_for_graph(*slam_node, [&] {
+    const auto topics = own_topics(slam_node);
+    return topics.contains("/pose_stamped") && topics.contains("/deskew_scan") &&
+           topics.contains("/tf") && topics.contains("/lio_scan");
+  }));
+  EXPECT_FALSE(wait_for_graph(*default_node, [&] {
+    const auto topics = own_topics(default_node);
+    return topics.contains("/lio_scan") || topics.contains("/tf");
+  }));
+  const auto topics = own_topics(slam_node);
+  ASSERT_TRUE(topics.contains("/lio_scan"));
+  EXPECT_EQ(topics.at("/lio_scan"), std::vector<std::string>{"ain_lio/msg/LioScan"});
+}
 
 using namespace std::chrono_literals;
 

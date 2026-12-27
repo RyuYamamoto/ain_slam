@@ -13,6 +13,7 @@ SEQUENCES = {
     "06": ("newer_college/06_dynamic_spinning/ros2_lio", "/os1_cloud_node", "os1_imu"),
     "aggressive": ("dlio_test_data/aggressive_ros2", "/robot", None),
     "trees-dome": ("dlio_test_data/trees_dome_ros2", "/robot", None),
+    "subt": ("subt-full-replay", "", "epson"),
 }
 
 
@@ -55,24 +56,39 @@ def configure_scan_qos(profiles, points_topic):
     return f"qos_overrides.{points_topic}.subscription.reliability", reliability
 
 
+def configure_imu_qos(profiles, imu_topic):
+    profile = profiles.setdefault(imu_topic, {})
+    prefix = f"qos_overrides.{imu_topic}.subscription"
+    return {
+        f"{prefix}.reliability": profile.setdefault("reliability", "reliable"),
+        f"{prefix}.history": profile.setdefault("history", "keep_all"),
+    }
+
+
+def imu_topic(sequence):
+    return "/imu/data" if sequence == "subt" else SEQUENCES[sequence][1] + "/imu"
+
+
 def replay(args, sequence, attempt, prefix):
     relative, topic_prefix, frame = SEQUENCES[sequence]
     points = topic_prefix + ("/points" if frame else "/lidar")
-    imu = topic_prefix + "/imu"
+    imu = imu_topic(sequence)
+    if sequence == "subt":
+        points = "/velodyne_points"
     frame = frame or args.dlio_base
     mode = args.mode
     external = args.dlio_executable or args.glim_executable
     if not external and not frame:
         raise ValueError("DLIO replay requires --dlio-base and a static transform command")
-    if not external and sequence in ("aggressive", "trees-dome") and not args.static_tf:
-        raise ValueError("DLIO replay requires --static-tf")
+    if not external and sequence in ("aggressive", "trees-dome", "subt") and not args.static_tf:
+        raise ValueError(f"{sequence} replay requires --static-tf")
     dataset = args.bags / relative
     metadata = yaml.safe_load((dataset / "metadata.yaml").read_text())
     duration = metadata["rosbag2_bagfile_information"]["duration"]["nanoseconds"] * 1e-9
     timeout = (args.duration or duration) / args.rate + 120.0
     output = args.output / f"{sequence}-{attempt}"
     output.mkdir(parents=True, exist_ok=False)
-    if args.static_tf and sequence in ("aggressive", "trees-dome"):
+    if args.static_tf and sequence in ("aggressive", "trees-dome", "subt"):
         transform = launch(args.static_tf, output / "tf.log")
     else:
         transform = None
@@ -90,9 +106,13 @@ def replay(args, sequence, attempt, prefix):
         profiles = yaml.safe_load(args.qos.read_text()) or {}
         parameter, reliability = configure_scan_qos(profiles, points)
         command += ["-p", f"{parameter}:={reliability}"]
+        for name, value in configure_imu_qos(profiles, imu).items():
+            command += ["-p", f"{name}:={value}"]
         player_qos = output / "qos.yaml"
         player_qos.write_text(yaml.safe_dump(profiles))
-    topics = ["/pose_stamped", "/pose_with_covariance_stamped"]
+    topics = ["/pose_stamped"]
+    if not args.pose_only:
+        topics.append("/pose_with_covariance_stamped")
     if args.record_clouds:
         topics += ["/deskew_scan", "/odometry_path"]
     if args.dlio_executable:
@@ -120,7 +140,8 @@ def replay(args, sequence, attempt, prefix):
     try:
         time.sleep(2)
         player = launch([
-            "ros2", "bag", "play", dataset, "--rate", args.rate, "--delay", "4",
+            "ros2", "bag", "play", dataset, "--wait-for-all-acked", "5000",
+            "--rate", args.rate, "--delay", "4",
             "--qos-profile-overrides-path", player_qos, "--disable-keyboard-controls",
             *([] if args.duration is None else ["--playback-duration", args.duration]),
         ], output / "player.log")
@@ -189,7 +210,9 @@ def main():
     parser.add_argument("--dlio-pose-origin", choices=("lidar", "base"), default="lidar",
                         help="Origin of the instrumented DLIO scan pose")
     parser.add_argument("--glim-config")
-    parser.add_argument("--record-clouds", action="store_true")
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument("--record-clouds", action="store_true")
+    outputs.add_argument("--pose-only", action="store_true")
     parser.add_argument("--static-tf", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.rate <= 0 or args.repeats <= 0 or (args.duration is not None and args.duration <= 0):
