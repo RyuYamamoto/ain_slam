@@ -41,6 +41,7 @@ struct PointToPlaneObservation
   std::optional<WallHeadingObservation> wall_heading{};
 
   Eigen::Index rank() const {return directions.cols();}
+  std::optional<gtsam::Pose3> reassociation_pose() const;
   void restrict_directions(const gtsam::Pose3 & pose);
 };
 

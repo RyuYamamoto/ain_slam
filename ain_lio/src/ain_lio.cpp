@@ -840,6 +840,7 @@ private:
     std::int64_t stamp_ns{};
     std::unique_ptr<MapManager::Registration> registration;
     std::unique_ptr<const pcl::KdTreeFLANN<PointType>> index;
+    bool uses_history{};
   };
 
   struct ScanMatch
@@ -891,11 +892,34 @@ private:
     const double max_rotation =
       scan.imu_gap ? std::numbers::pi / 4.0 : max_pose_correction_rotation_;
     const auto start = MapManager::Clock::now();
+    std::optional<lio::PointToPlaneObservation> initial;
     if (target.index) {
-      match.point_to_plane = lio::match_point_to_plane(
-        *source, *target.index, gtsam::Pose3(predicted_map_from_base),
-        point_to_plane_min_information_, point_to_plane_min_information_ratio_,
-        correspondence_threads_, point_to_plane_balance_support_);
+      const auto associate = [&](const gtsam::Pose3 & pose) {
+          return lio::match_point_to_plane(
+            *source, *target.index, pose, point_to_plane_min_information_,
+            point_to_plane_min_information_ratio_, correspondence_threads_,
+            point_to_plane_balance_support_);
+        };
+      match.point_to_plane = associate(gtsam::Pose3(predicted_map_from_base));
+      if (target.uses_history && !scan.imu_gap && !require_full_rank) {
+        constexpr int max_reassociations = 2;
+        for (int pass = 0; pass < max_reassociations; ++pass) {
+          const auto pose = match.point_to_plane->reassociation_pose();
+          if (!pose || !lio::pose_correction(predicted_map_from_base, pose->matrix()).within(
+              max_translation, max_rotation))
+          {
+            break;
+          }
+          auto refined = associate(*pose);
+          if (refined.rank() != 6) {
+            break;
+          }
+          if (!initial) {
+            initial = std::move(match.point_to_plane);
+          }
+          match.point_to_plane = std::move(refined);
+        }
+      }
     } else if (source->size() >= 3) {
       target.registration->setInputSource(source);
       PointCloud aligned;
@@ -918,8 +942,8 @@ private:
       }
     }
     match.align_duration = MapManager::Clock::now() - start;
-    if (match.point_to_plane) {
-      const Eigen::Index minimum_rank = require_full_rank ? 6 : 1;
+    while (match.point_to_plane) {
+      const Eigen::Index minimum_rank = require_full_rank || initial ? 6 : 1;
       auto wall_trial = wall_heading_;
       if (use_parallel_wall_heading_ && !scan.imu_gap && !require_full_rank) {
         gtsam::Rot3 imu_delta;
@@ -950,13 +974,18 @@ private:
           scan.imu_gap, minimum_rank, scan.wheel_travel);
         wall_trial = {};
       }
-      match.update_duration = MapManager::Clock::now() - update_start;
+      match.update_duration += MapManager::Clock::now() - update_start;
       if (match.map_from_base) {
         wall_heading_ = scan.imu_gap || require_full_rank ? lio::ParallelWallHeading{} : wall_trial;
         if (timing_ && match.point_to_plane->wall_heading) {
           std::fprintf(stderr, "wall_heading %lld\n", static_cast<long long>(stamp_ns));
         }
+        break;
       }
+      if (!initial) {
+        break;
+      }
+      match.point_to_plane = std::exchange(initial, std::nullopt);
     }
     return match;
   }
@@ -1035,7 +1064,8 @@ private:
       previous_target_.emplace(std::move(target_));
     }
     target_matched_ = false;
-    target_ = MatchingTarget{map->stamp_ns, std::move(map->registration), std::move(map->index)};
+    target_ = MatchingTarget{
+      map->stamp_ns, std::move(map->registration), std::move(map->index), map->uses_history};
     const auto end = MapManager::Clock::now();
     if (initial_scan_) {
       state_stamp_ = lio::seconds(initial_scan_->stamp_ns);

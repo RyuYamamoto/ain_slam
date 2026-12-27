@@ -1438,6 +1438,30 @@ std::array<sensor_type::Imu, 4> imu_samples(double start, double dt)
 
 }  // namespace
 
+TEST(PointToPlane, ReassociationRequiresFullRankAndStrictlyLowerCost)
+{
+  lio::PointToPlaneObservation observation{};
+  observation.reference = gtsam::Pose3();
+  observation.directions = gtsam::Matrix66::Identity();
+  for (int axis = 0; axis < 3; ++axis) {
+    const gtsam::Vector3 normal = gtsam::Vector3::Unit(axis);
+    const gtsam::Point3 point = gtsam::Vector3::Unit((axis + 1) % 3);
+    observation.residuals.push_back({point, point, normal, 1.0});
+    observation.residuals.push_back({-point, -point, normal, 1.0});
+  }
+  EXPECT_FALSE(observation.reassociation_pose());
+  const gtsam::Vector3 shift(0.01, -0.02, 0.03);
+  for (auto & residual : observation.residuals) {
+    residual.center += shift;
+  }
+  const auto pose = observation.reassociation_pose();
+  ASSERT_TRUE(pose);
+  EXPECT_TRUE(pose->translation().isApprox(shift));
+  EXPECT_TRUE(pose->rotation().equals(gtsam::Rot3(), 1e-12));
+  observation.directions.conservativeResize(6, 5);
+  EXPECT_FALSE(observation.reassociation_pose());
+}
+
 TEST(PointToPlane, DetectsObservableDirectionsInPlaneHallwayAndCorner)
 {
   const auto plane = plane_cloud({2});
@@ -2033,6 +2057,78 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     result = process_queued_scan(lio);
     ASSERT_TRUE(result);
     EXPECT_FALSE(result->imu_only);
+  }
+}
+
+TEST_F(AinLioTest, ReassociatingHistoricalPlanesReducesMotionErrorAtAStep)
+{
+  const auto corner = plane_cloud({0, 1, 2});
+  PointCloud stepped = *corner;
+  for (auto & point : stepped) {
+    if (point.x == 3.0f && point.y > 0.0f) {
+      point.x += 0.25f;
+    }
+  }
+  double initial_error = 0.0;
+  for (const int capacity : {0, 4096}) {
+    SCOPED_TRACE(capacity);
+    auto cfg = config();
+    cfg.smoother_type = SmootherType::FixedLag;
+    cfg.max_submap_size = 1;
+    cfg.translation_threshold = 0.0;
+    cfg.voxel_map_resolution = 0.02;
+    cfg.use_incremental_voxel_map = true;
+    cfg.voxel_history_capacity = capacity;
+    BuildGate gate;
+    std::binary_semaphore completed(0);
+    std::atomic_bool building{false};
+    AinLio lio(cfg, true, false, [&] {
+      gate.block();
+      building = true;
+    }, [&] {
+      if (building.exchange(false)) {
+        completed.release();
+      }
+    });
+    ReleaseGate release{gate};
+    lio.set_scan_voxel_size(0.02);
+    lio.set_crop_area(Eigen::Vector4f(-1, -1, -1, 1), Eigen::Vector4f(1, 1, 1, 1));
+    int sample = -3;
+    const auto feed = [&](int i, float x) {
+        auto scan = std::make_unique<PointCloud>(stepped);
+        for (auto & point : *scan) {
+          point.x -= x;
+        }
+        for (; sample <= 10 * i + 6; ++sample) {
+          lio.insert_imu({100.0 + sample * 0.01,
+            {0.0, 0.0, gravity}, Eigen::Vector3d::Zero()});
+        }
+        lio.insert_points({100000000001 + 100000000LL * i, {}, std::move(scan)});
+        return lio.process();
+      };
+    EXPECT_FALSE(feed(0, 0.f));
+    EXPECT_FALSE(feed(1, 0.f));
+    ASSERT_TRUE(gate.wait_until_entered(1));
+    gate.release_through(1);
+    ASSERT_TRUE(completed.try_acquire_for(2s));
+    const auto first = feed(2, 0.04f);
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(first->imu_only);
+    ASSERT_TRUE(gate.wait_until_entered(2));
+    gate.release_through(2);
+    ASSERT_TRUE(completed.try_acquire_for(2s));
+    const auto next = feed(7, 0.27f);
+    ASSERT_TRUE(next);
+    ASSERT_FALSE(next->imu_only);
+    EXPECT_EQ(next->map_stamp_ns, 100200000001);
+    const double travel = next->pose(0, 3) - first->pose(0, 3);
+    const double error = std::abs(travel - 0.23);
+    if (capacity == 0) {
+      initial_error = error;
+    } else {
+      EXPECT_LT(error, initial_error);
+      EXPECT_LT(error, cfg.voxel_map_resolution);
+    }
   }
 }
 
