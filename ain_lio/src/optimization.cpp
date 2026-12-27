@@ -236,9 +236,24 @@ void deskew_initial(
 {
   const auto stamp = seconds(scan.stamp_ns);
   const auto start = std::ranges::lower_bound(imu, stamp, {}, &sensor_type::Imu::stamp);
-  const gtsam::NavState state(gtsam::Pose3(pose), velocity);
+  const gtsam::Pose3 reference(pose);
+  gtsam::NavState state(reference, velocity);
+  const auto params = integration_parameters(gravity);
+  gtsam::PreintegratedImuMeasurements integration(params, bias);
+  if (start != imu.begin()) {
+    for (auto sample = imu.begin(); sample != start; ++sample) {
+      integrate_interval(integration, *sample, *std::next(sample));
+    }
+    const double dt = integration.deltaTij();
+    const auto rotation = reference.rotation() * integration.deltaRij().inverse();
+    const gtsam::Vector3 initial_velocity =
+      velocity - params->n_gravity * dt - rotation.rotate(integration.deltaVij());
+    const gtsam::Point3 position = reference.translation() - initial_velocity * dt -
+      0.5 * params->n_gravity * dt * dt - rotation.rotate(integration.deltaPij());
+    state = gtsam::NavState(gtsam::Pose3(rotation, position), initial_velocity);
+    integration.resetIntegration();
+  }
   std::vector<PoseAtTime> trajectory{{imu.front().stamp, pose_from_nav_state(state)}};
-  gtsam::PreintegratedImuMeasurements integration(integration_parameters(gravity), bias);
   extend_trajectory(integration, state, bias, imu, trajectory);
   deskew(scan, trajectory[start - imu.begin()].pose, trajectory);
 }
