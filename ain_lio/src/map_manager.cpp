@@ -557,10 +557,9 @@ MapManager::CompletedMap MapManager::incorporate(const Request & request, Keyfra
   }
   const auto index_start = Clock::now();
   auto registration = prepare_target_ ? prepare_target_(points) : nullptr;
-  std::unique_ptr<pcl::KdTreeFLANN<PointType>> index;
+  std::unique_ptr<lio::PointToPlaneIndex> index;
   if (build_index_) {
-    index = std::make_unique<pcl::KdTreeFLANN<PointType>>();
-    index->setInputCloud(points);
+    index = std::make_unique<lio::PointToPlaneIndex>(points);
   }
   if (log_timing_) {
     std::fprintf(stderr, "map_index %lld index_ms=%.6f\n",

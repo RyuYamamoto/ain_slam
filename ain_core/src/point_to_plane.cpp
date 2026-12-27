@@ -3,8 +3,10 @@
 
 #include "ain_core/point_to_plane.hpp"
 
+#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/QR>
+#include <flann/algorithms/dist.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -97,13 +99,56 @@ Eigen::Matrix<double, 1, 6> point_jacobian(
   return jacobian;
 }
 
-}  // namespace
+struct PclSearch
+{
+  const pcl::KdTreeFLANN<pcl::PointXYZI> & target;
+  pcl::Indices indices = pcl::Indices(5);
+  std::vector<float> distances = std::vector<float>(5);
 
-PointToPlaneObservation match_point_to_plane(
-  const pcl::PointCloud<pcl::PointXYZI> & source,
-  const pcl::KdTreeFLANN<pcl::PointXYZI> & target,
+  int nearest_five(const pcl::PointXYZI & point)
+  {
+    return target.nearestKSearch(point, 5, indices, distances);
+  }
+};
+
+struct Plane
+{
+  gtsam::Point3 center;
+  gtsam::Vector3 normal;
+};
+
+template<class Indices>
+std::optional<Plane> fit_plane(const PointToPlaneIndex::Cloud & cloud, const Indices & indices)
+{
+  Eigen::Matrix<double, 3, 5> neighbors;
+  for (int i = 0; i < 5; ++i) {
+    const pcl::PointXYZI & neighbor = cloud[indices[i]];
+    neighbors.col(i) = neighbor.getVector3fMap().cast<double>();
+  }
+  const gtsam::Point3 center = neighbors.rowwise().mean();
+  neighbors.colwise() -= center;
+  const Eigen::Matrix3d covariance = neighbors * neighbors.transpose() / 5.0;
+  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> plane(covariance);
+  const auto & values = plane.eigenvalues();
+  if (plane.info() != Eigen::Success || values(1) <= 1e-4 || values(0) > 0.1 * values(1)) {
+    return std::nullopt;
+  }
+  return Plane{center, plane.eigenvectors().col(0)};
+}
+
+const auto nearest_plane = [](
+  std::size_t, auto & search, const auto & query, const auto & cloud) -> std::optional<Plane> {
+    if (search.nearest_five(query) != 5 || search.distances.back() > 1.f) {
+      return std::nullopt;
+    }
+    return fit_plane(cloud, search.indices);
+  };
+
+template<class Search, class Target, class FindPlane>
+PointToPlaneObservation match_planes(
+  const pcl::PointCloud<pcl::PointXYZI> & source, const Target & target,
   const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
-  int threads, bool balance_support)
+  int threads, bool balance_support, const FindPlane & find_plane)
 {
   PointToPlaneObservation observation{
     reference, {}, gtsam::Matrix::Zero(6, 0), gtsam::Vector6::Zero(), min_information};
@@ -111,14 +156,14 @@ PointToPlaneObservation match_point_to_plane(
   if (cloud->size() < 5 || source.size() < 20) {
     return observation;
   }
-  std::vector<PointToPlaneResidual> candidates(source.size());
+  auto & candidates = observation.residuals;
+  candidates.resize(source.size());
   std::vector<std::array<pcl::index_t, 5>> support(balance_support ? source.size() : 0);
   const Eigen::Matrix3d rotation = reference.rotation().matrix();
   const Eigen::Vector3d translation = reference.translation();
   #pragma omp parallel num_threads(threads)
   {
-    pcl::Indices indices(5);
-    std::vector<float> distances(5);
+    Search search{target};
     #pragma omp for schedule(static)
     for (std::size_t index = 0; index < source.size(); ++index) {
       const Eigen::Vector3d point = source[index].getVector3fMap().cast<double>();
@@ -128,23 +173,15 @@ PointToPlaneObservation match_point_to_plane(
       }
       pcl::PointXYZI query;
       query.getVector3fMap() = transformed.cast<float>();
-      if (target.nearestKSearch(query, 5, indices, distances) != 5 || distances.back() > 1.f) {
+      if (!query.getVector3fMap().allFinite()) {
+        continue;
+      }
+      const auto plane = find_plane(index, search, query, *cloud);
+      if (!plane) {
         continue;
       }
 
-      Eigen::Matrix<double, 3, 5> neighbors;
-      for (int i = 0; i < 5; ++i) {
-        neighbors.col(i) = (*cloud)[indices[i]].getVector3fMap().cast<double>();
-      }
-      const gtsam::Point3 center = neighbors.rowwise().mean();
-      neighbors.colwise() -= center;
-      const Eigen::Matrix3d covariance = neighbors * neighbors.transpose() / 5.0;
-      const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> plane(covariance);
-      const auto & values = plane.eigenvalues();
-      if (plane.info() != Eigen::Success || values(1) <= 1e-4 || values(0) > 0.1 * values(1)) {
-        continue;
-      }
-      const gtsam::Vector3 normal = plane.eigenvectors().col(0);
+      const auto & [center, normal] = *plane;
       const double distance = std::abs(normal.dot(transformed - center));
       if (distance > 0.30) {
         continue;
@@ -152,7 +189,7 @@ PointToPlaneObservation match_point_to_plane(
       const double weight = distance <= huber_distance ? 1.0 : std::sqrt(huber_distance / distance);
       candidates[index] = {point, center, normal, weight / point_sigma};
       if (balance_support) {
-        std::copy_n(indices.begin(), 5, support[index].begin());
+        std::copy_n(search.indices.begin(), 5, support[index].begin());
       }
     }
   }
@@ -167,6 +204,7 @@ PointToPlaneObservation match_point_to_plane(
       }
     }
   }
+  std::size_t accepted = 0;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     auto & residual = candidates[i];
     if (residual.weight > 0.0) {
@@ -179,9 +217,13 @@ PointToPlaneObservation match_point_to_plane(
       }
       const auto jacobian = (tangent_scale * point_jacobian(residual, rotation)).eval();
       information.noalias() += jacobian.transpose() * jacobian;
-      observation.residuals.push_back(residual);
+      if (accepted != i) {
+        candidates[accepted] = residual;
+      }
+      ++accepted;
     }
   }
+  candidates.resize(accepted);
   if (observation.residuals.size() >= 20) {
     observation.translation_information = information.bottomRightCorner<3, 3>();
     const Eigen::SelfAdjointEigenSolver<gtsam::Matrix> eigen(information);
@@ -194,6 +236,108 @@ PointToPlaneObservation match_point_to_plane(
     }
   }
   return observation;
+}
+
+}  // namespace
+
+struct PointToPlaneIndex::Scan::Neighborhood
+{
+  Eigen::Vector3f origin;
+  float radius{};
+  std::array<std::size_t, 5> indices;
+  std::optional<Plane> plane;
+
+  bool contains_five(Search & search, const pcl::PointXYZI & point, const Cloud & cloud) const
+  {
+    if (radius == 0.f) {
+      return false;
+    }
+    // The sixth neighbor can approach by at most the displacement since the last tree query.
+    const float limit = radius - (point.getVector3fMap() - origin).norm();
+    if (!(limit > 0.f)) {
+      return false;
+    }
+    flann::L2_Simple<float> distance;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      const auto id = indices[i];
+      const float d = distance(point.data, cloud[id].data, 3);
+      auto j = i;
+      while (j && search.distances[j - 1] > d) {
+        search.distances[j] = search.distances[j - 1];
+        search.indices[j] = search.indices[j - 1];
+        --j;
+      }
+      search.distances[j] = d;
+      search.indices[j] = id;
+    }
+    // Ties depend on tree traversal order, including ties among the first four.
+    return search.distances.back() < limit * limit &&
+           std::adjacent_find(search.distances.begin(), search.distances.end()) ==
+           search.distances.end();
+  }
+
+  std::optional<Plane> find(Search & search, const pcl::PointXYZI & point, const Cloud & cloud)
+  {
+    const bool cached = radius > 0.f;
+    if (!contains_five(search, point, cloud)) {
+      const auto bound = search.nearest_five_with_bound(point);
+      radius = bound.value_or(0.f);
+      if (!bound) {
+        return std::nullopt;
+      }
+      origin = point.getVector3fMap();
+    }
+    if (cached && indices == search.indices) {
+      return search.distances.back() <= 1.f ? plane : std::nullopt;
+    }
+    if (search.distances.back() > 1.f) {
+      radius = 0.f;
+      return std::nullopt;
+    }
+    indices = search.indices;
+    plane = fit_plane(cloud, indices);
+    return plane;
+  }
+};
+
+PointToPlaneIndex::Scan::Scan(const Cloud & source, const PointToPlaneIndex & target)
+: source_(source), target_(target)
+{
+}
+
+PointToPlaneIndex::Scan::~Scan() = default;
+
+PointToPlaneObservation PointToPlaneIndex::Scan::match(
+  const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
+  int threads, bool balance_support)
+{
+  neighborhoods_.resize(source_.size());
+  const auto find = [this](std::size_t index, Search & search, const auto & query,
+      const Cloud & cloud) {return neighborhoods_[index].find(search, query, cloud);};
+  return match_planes<Search>(
+    source_, target_, reference, min_information, min_information_ratio, threads,
+    balance_support, find);
+}
+
+PointToPlaneObservation match_point_to_plane(
+  const pcl::PointCloud<pcl::PointXYZI> & source, const PointToPlaneIndex & target,
+  const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
+  int threads, bool balance_support)
+{
+  return match_planes<PointToPlaneIndex::Search>(
+    source, target, reference, min_information, min_information_ratio, threads,
+    balance_support, nearest_plane);
+}
+
+PointToPlaneObservation match_point_to_plane(
+  const pcl::PointCloud<pcl::PointXYZI> & source,
+  const pcl::KdTreeFLANN<pcl::PointXYZI> & target,
+  const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
+  int threads, bool balance_support)
+{
+  return match_planes<PclSearch>(
+    source, target, reference, min_information, min_information_ratio, threads,
+    balance_support, nearest_plane);
 }
 
 std::optional<gtsam::Pose3> PointToPlaneObservation::reassociation_pose() const

@@ -1124,11 +1124,10 @@ TEST(MapManagerTest, IncrementalMapMatchesRebuiltCentroids)
       EXPECT_TRUE(actual.getVector3fMap().isApprox(reference.getVector3fMap(), 1e-6f));
       EXPECT_FLOAT_EQ(actual.intensity, reference.intensity);
     }
-    std::vector<int> indices;
-    std::vector<float> distances;
+    lio::PointToPlaneIndex::Search search(*completed->index);
     const auto & query = expected->points->back();
-    ASSERT_EQ(completed->index->nearestKSearch(query, 1, indices, distances), 1);
-    EXPECT_NEAR(distances.front(), 0.f, 1e-10f);
+    ASSERT_EQ(search.nearest_five(query), std::min<std::size_t>(5, expected->points->size()));
+    EXPECT_NEAR(search.distances.front(), 0.f, 1e-10f);
     if (i == 0) {
       original = completed->points;
     }
@@ -1437,6 +1436,124 @@ std::array<sensor_type::Imu, 4> imu_samples(double start, double dt)
 }
 
 }  // namespace
+
+TEST(PointToPlane, PreservesPclNeighborOrderAndResidualsAcrossThreads)
+{
+  const auto map = plane_cloud({0, 1, 2});
+  pcl::KdTreeFLANN<PointType> reference;
+  reference.setInputCloud(map);
+  lio::PointToPlaneIndex index(map);
+  lio::PointToPlaneIndex::Search search(index);
+  pcl::Indices ids;
+  std::vector<float> distances;
+  for (const auto & query : *map) {
+    ASSERT_EQ(reference.nearestKSearch(query, 5, ids, distances), 5);
+    ASSERT_EQ(search.nearest_five(query), 5u);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(search.indices[i], static_cast<std::size_t>(ids[i]));
+      EXPECT_EQ(search.distances[i], distances[i]);
+    }
+  }
+
+  for (bool balance : {false, true}) {
+    const auto expected = lio::match_point_to_plane(*map, reference, {}, 1., 0.03, 1, balance);
+    const auto actual = lio::match_point_to_plane(*map, index, {}, 1., 0.03, 4, balance);
+    ASSERT_FALSE(expected.residuals.empty());
+    ASSERT_EQ(actual.residuals.size(), expected.residuals.size());
+    for (std::size_t i = 0; i < actual.residuals.size(); ++i) {
+      const auto & a = actual.residuals[i];
+      const auto & b = expected.residuals[i];
+      EXPECT_EQ(a.point, b.point);
+      EXPECT_EQ(a.center, b.center);
+      EXPECT_EQ(a.normal, b.normal);
+      EXPECT_EQ(a.weight, b.weight);
+    }
+    EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+    EXPECT_EQ(actual.directions, expected.directions);
+  }
+}
+
+TEST(PointToPlane, ReassociationPreservesOrderedPlanesWhenNeighborsChange)
+{
+  const auto map = plane_cloud({0, 1, 2});
+  const lio::PointToPlaneIndex index(map);
+  const auto check = [&](bool balance) {
+      lio::PointToPlaneIndex::Scan scan(*map, index);
+      for (const auto offset : {0.002, 0.003, 0.08, 0.16, 0.0, 0.32, 0.12, 0.099}) {
+        SCOPED_TRACE(offset);
+        const gtsam::Pose3 pose(gtsam::Rot3(), gtsam::Point3(offset, 0.3 * offset, -offset));
+        const auto expected = lio::match_point_to_plane(*map, index, pose, 1., 0.03, 1, balance);
+        const auto actual = scan.match(pose, 1., 0.03, 4, balance);
+        ASSERT_EQ(actual.residuals.size(), expected.residuals.size());
+        for (std::size_t i = 0; i < actual.residuals.size(); ++i) {
+          const auto & a = actual.residuals[i];
+          const auto & b = expected.residuals[i];
+          EXPECT_EQ(a.point, b.point);
+          EXPECT_EQ(a.center, b.center);
+          EXPECT_EQ(a.normal, b.normal);
+          EXPECT_EQ(a.weight, b.weight);
+        }
+        EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+        EXPECT_EQ(actual.directions, expected.directions);
+      }
+    };
+  check(false);
+  check(true);
+}
+
+TEST(PointToPlane, ReassociationChecksTheLastTreeQueryAtTheFifthNeighborBoundary)
+{
+  auto map = std::make_shared<PointCloud>();
+  for (const float x : {0.04f, 0.08f, 0.12f, 0.16f}) {
+    map->emplace_back(x, 0.f, 0.f, 1.f);
+  }
+  PointCloud source;
+  source.resize(20, PointType(0.f, 0.f, 0.f, 1.f));
+  for (const auto & extra : {PointType(-0.214f, 0.312f, 0.f, 1.f),
+    PointType(0.41f, 0.f, 0.f, 1.f), PointType(-0.42f, 0.f, 0.f, 1.f)})
+  {
+    map->push_back(extra);
+    const lio::PointToPlaneIndex index(map);
+    lio::PointToPlaneIndex::Scan scan(source, index);
+    for (const auto x : {-0.02, -0.01, 0., 0.02, 0.1, -0.02}) {
+      SCOPED_TRACE(x);
+      const gtsam::Pose3 pose(gtsam::Rot3(), gtsam::Point3(x, 0., 0.));
+      const auto expected = lio::match_point_to_plane(source, index, pose, 1., 0.03, 1);
+      const auto actual = scan.match(pose, 1., 0.03, 2, false);
+      EXPECT_EQ(actual.residuals.size(), expected.residuals.size());
+      EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+      if (x == -0.02) {
+        EXPECT_EQ(actual.residuals.size(), source.size());
+      }
+      if (x == 0.02 && map->size() >= 6) {
+        EXPECT_TRUE(actual.residuals.empty());
+      }
+    }
+  }
+}
+
+TEST(PointToPlane, ReassociationUsesTheTreeOrderForAnExactTieAtTheFifthPoint)
+{
+  auto map = std::make_shared<PointCloud>();
+  for (const float x : {0.04f, 0.08f, 0.12f, 0.16f}) {
+    map->emplace_back(x, 0.f, 0.f, 1.f);
+  }
+  map->emplace_back(0.25f, 0.25f, 0.f, 1.f);
+  map->emplace_back(0.25f, -0.25f, 0.f, 1.f);
+  const lio::PointToPlaneIndex index(map);
+  PointCloud source;
+  source.resize(20, PointType(0.f, 0.f, 0.f, 1.f));
+  lio::PointToPlaneIndex::Scan scan(source, index);
+  const gtsam::Pose3 offset(gtsam::Rot3(), gtsam::Point3(0., -0.01, 0.));
+  const auto previous = scan.match(offset, 1., 0.03, 1, false);
+  const auto expected = lio::match_point_to_plane(source, index, {}, 1., 0.03, 1);
+  const auto actual = scan.match({}, 1., 0.03, 2, false);
+  ASSERT_EQ(previous.residuals.size(), source.size());
+  ASSERT_EQ(expected.residuals.size(), source.size());
+  ASSERT_EQ(actual.residuals.size(), source.size());
+  EXPECT_NE(previous.residuals.front().center.y(), expected.residuals.front().center.y());
+  EXPECT_EQ(actual.residuals.front().center, expected.residuals.front().center);
+}
 
 TEST(PointToPlane, ReassociationRequiresFullRankAndStrictlyLowerCost)
 {

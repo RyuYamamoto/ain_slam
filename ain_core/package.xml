@@ -10,6 +10,7 @@
   <depend>eigen</depend>
   <depend>gtsam</depend>
   <build_depend>libpcl-all-dev</build_depend>
+  <depend>libflann-dev</depend>
   <build_export_depend>libpcl-all-dev</build_export_depend>
   <exec_depend>libpcl-common</exec_depend>
   <exec_depend>libpcl-kdtree</exec_depend>

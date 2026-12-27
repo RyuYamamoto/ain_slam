@@ -9,7 +9,6 @@
 #include <pcl/filters/voxel_grid.h>
 #include <tbb/parallel_for.h>
 
-#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
@@ -839,7 +838,7 @@ private:
   {
     std::int64_t stamp_ns{};
     std::unique_ptr<MapManager::Registration> registration;
-    std::unique_ptr<const pcl::KdTreeFLANN<PointType>> index;
+    std::unique_ptr<const lio::PointToPlaneIndex> index;
     bool uses_history{};
   };
 
@@ -894,14 +893,23 @@ private:
     const auto start = MapManager::Clock::now();
     std::optional<lio::PointToPlaneObservation> initial;
     if (target.index) {
+      std::optional<lio::PointToPlaneIndex::Scan> repeated;
+      if (target.uses_history && !scan.imu_gap && !require_full_rank) {
+        repeated.emplace(*source, *target.index);
+      }
       const auto associate = [&](const gtsam::Pose3 & pose) {
+          if (repeated) {
+            return repeated->match(
+              pose, point_to_plane_min_information_, point_to_plane_min_information_ratio_,
+              correspondence_threads_, point_to_plane_balance_support_);
+          }
           return lio::match_point_to_plane(
             *source, *target.index, pose, point_to_plane_min_information_,
             point_to_plane_min_information_ratio_, correspondence_threads_,
             point_to_plane_balance_support_);
         };
       match.point_to_plane = associate(gtsam::Pose3(predicted_map_from_base));
-      if (target.uses_history && !scan.imu_gap && !require_full_rank) {
+      if (repeated) {
         constexpr int max_reassociations = 2;
         for (int pass = 0; pass < max_reassociations; ++pass) {
           const auto pose = match.point_to_plane->reassociation_pose();
