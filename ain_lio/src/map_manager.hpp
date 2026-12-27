@@ -56,10 +56,16 @@ public:
 private:
   class IncrementalVoxelMap;
 
+  struct Observation
+  {
+    float x, y, z, intensity;
+  };
+  using Frame = std::shared_ptr<const std::vector<Observation>>;
+
   struct Keyframe
   {
     Eigen::Matrix4d pose;
-    PointCloudConstPtr points_in_map;
+    Frame points_in_map;
   };
 
   struct Request
@@ -77,8 +83,8 @@ private:
   enum class KeyframeReason {None, Initial, Translation, Rotation};
   CompletedMap incorporate(const Request & request, KeyframeReason reason);
   KeyframeReason keyframe_reason(const Request & request) const;
-  std::vector<PointCloudConstPtr> local_map_frames(
-    const PointCloudConstPtr & newest, const Eigen::Matrix4d & map_from_base) const;
+  std::vector<Frame> local_map_frames(
+    const Frame & newest, const Eigen::Matrix4d & map_from_base) const;
   PointCloud::Ptr downsample(const PointCloudConstPtr & points) const;
 
   const float resolution_;

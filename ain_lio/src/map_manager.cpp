@@ -93,7 +93,7 @@ public:
   bool history_enabled() const {return history_capacity_ != 0;}
 
   PointCloudPtr update(
-    std::vector<PointCloudConstPtr> frames, bool use_history, const std::deque<Keyframe> & retained)
+    std::vector<Frame> frames, bool use_history, const std::deque<Keyframe> & retained)
   {
     if (use_history) {
       if (samples_.voxels.empty()) {
@@ -103,7 +103,7 @@ public:
           // Active samples may already have been evicted from the bounded history.
           for (const auto & point : *committed_) {
             const Observation sample{point.x, point.y, point.z, point.intensity};
-            const auto entry = samples_.voxels.emplace(key(point), Sample{sample, 0}).first;
+            const auto entry = samples_.voxels.emplace(key(sample), Sample{sample, 0}).first;
             samples_.ordered.push_back(&*entry);
           }
         }
@@ -123,9 +123,9 @@ private:
     int positive_infinite_intensities{};
     int negative_infinite_intensities{};
 
-    void accumulate(const PointType & point, int sign)
+    void accumulate(const Observation & point, int sign)
     {
-      sum.head<3>() += sign * point.getVector3fMap().cast<double>();
+      sum.head<3>() += sign * Eigen::Vector3d(point.x, point.y, point.z);
       if (std::isfinite(point.intensity)) {
         sum.w() += sign * static_cast<double>(point.intensity);
       } else if (std::isnan(point.intensity)) {
@@ -152,8 +152,6 @@ private:
     }
   };
 
-  using Observation = std::array<float, 4>;
-
   struct Sample
   {
     Observation point;
@@ -176,7 +174,7 @@ private:
 
   template<class Cell>
   PointCloudPtr update(
-    std::vector<PointCloudConstPtr> frames, Grid<Cell> & grid,
+    std::vector<Frame> frames, Grid<Cell> & grid,
     const std::deque<Keyframe> & retained)
   {
     constexpr bool keep_first = std::is_same_v<Cell, Sample>;
@@ -201,15 +199,14 @@ private:
       }
     }
     const auto previous_size = ordered.size();
-    const auto insert = [&](const PointCloudConstPtr & frame) {
+    const auto insert = [&](const Frame & frame) {
         for (const auto & point : *frame) {
           if (pcl::isFinite(point)) {
             const auto [entry, inserted] = voxels.try_emplace(key(point));
             if (inserted) {
               ordered.push_back(&*entry);
               if constexpr (keep_first) {
-                const auto p = first_observation(entry->first, point);
-                entry->second.point = {p.x, p.y, p.z, p.intensity};
+                entry->second.point = first_observation(entry->first, point);
               }
             }
             ++entry->second.count;
@@ -260,7 +257,7 @@ private:
       *live++ = voxel;
       if constexpr (keep_first) {
         const auto & p = value.point;
-        cloud->emplace_back(p[0], p[1], p[2], p[3]);
+        cloud->emplace_back(p.x, p.y, p.z, p.intensity);
       } else {
         cloud->push_back(value.centroid());
       }
@@ -311,7 +308,7 @@ private:
     std::uint8_t next{};
   };
 
-  PointType first_observation(const VoxelKey & id, const PointType & point)
+  Observation first_observation(const VoxelKey & id, const Observation & point)
   {
     constexpr std::size_t bucket_size = 64;
     static_assert(bucket_size <= std::numeric_limits<std::uint8_t>::max());
@@ -321,18 +318,18 @@ private:
     const auto index = boost::hash<VoxelKey>{}(id) % history_.size();
     auto & bucket = history_[index];
     for (const auto & stored : bucket.points()) {
-      if (voxel_coordinate(stored[2]) == id[0] && voxel_coordinate(stored[1]) == id[1] &&
-        voxel_coordinate(stored[0]) == id[2])
+      if (voxel_coordinate(stored.z) == id[0] && voxel_coordinate(stored.y) == id[1] &&
+        voxel_coordinate(stored.x) == id[2])
       {
-        return PointType(stored[0], stored[1], stored[2], stored[3]);
+        return stored;
       }
     }
     const auto capacity = std::min(bucket_size, history_capacity_ - index * bucket_size);
-    bucket.insert({point.x, point.y, point.z, point.intensity}, capacity, committed_ ? &undo_ : nullptr);
+    bucket.insert(point, capacity, committed_ ? &undo_ : nullptr);
     return point;
   }
 
-  VoxelKey key(const PointType & point) const
+  VoxelKey key(const Observation & point) const
   {
     return {voxel_coordinate(point.z), voxel_coordinate(point.y), voxel_coordinate(point.x)};
   }
@@ -349,7 +346,7 @@ private:
   std::vector<Bucket> history_;
   PointCloudConstPtr committed_;
   std::vector<Insertion> undo_;
-  std::vector<PointCloudConstPtr> frames_;
+  std::vector<Frame> frames_;
   Grid<Voxel> centroids_;
   Grid<Sample> samples_;
 };
@@ -504,11 +501,11 @@ PointCloud::Ptr MapManager::downsample(const PointCloudConstPtr & points) const
   return output;
 }
 
-std::vector<PointCloudConstPtr> MapManager::local_map_frames(
-  const PointCloudConstPtr & newest, const Eigen::Matrix4d & map_from_base) const
+std::vector<MapManager::Frame> MapManager::local_map_frames(
+  const Frame & newest, const Eigen::Matrix4d & map_from_base) const
 {
   const auto retained = std::min(capacity_ - 1, keyframes_.size());
-  std::vector<PointCloudConstPtr> frames{newest};
+  std::vector<Frame> frames{newest};
   frames.reserve(retained + 1);
   if (history_capacity_ > capacity_ && retained != 0 && retained < keyframes_.size()) {
     const Eigen::Vector3d position = map_from_base.topRightCorner<3, 1>();
@@ -533,12 +530,16 @@ std::vector<PointCloudConstPtr> MapManager::local_map_frames(
 MapManager::CompletedMap MapManager::incorporate(const Request & request, KeyframeReason reason)
 {
   const auto scan = downsample(request.points);
-  const auto transformed = std::make_shared<PointCloud>();
-  pcl::transformPointCloud(*scan, *transformed, request.pose);
-  if (transformed->empty()) {
+  if (scan->empty()) {
     throw std::runtime_error("filtered keyframe is empty");
   }
 
+  pcl::transformPointCloud(*scan, *scan, request.pose);
+  auto transformed = std::make_shared<std::vector<Observation>>();
+  transformed->reserve(scan->size());
+  for (const auto & point : *scan) {
+    transformed->push_back({point.x, point.y, point.z, point.intensity});
+  }
   auto frames = local_map_frames(transformed, request.pose);
   const bool use_history = voxel_map_ && voxel_map_->history_enabled() &&
     (uses_history_ || reason == KeyframeReason::Translation);
@@ -546,9 +547,17 @@ MapManager::CompletedMap MapManager::incorporate(const Request & request, Keyfra
   if (voxel_map_) {
     points = voxel_map_->update(std::move(frames), use_history, keyframes_);
   } else {
-    auto window = std::make_shared<PointCloud>(*frames.front());
-    for (std::size_t i = 1; i < frames.size(); ++i) {
-      *window += *frames[i];
+    auto window = std::make_shared<PointCloud>();
+    std::size_t count = 0;
+    for (const auto & frame : frames) {
+      count += frame->size();
+    }
+    window->reserve(count);
+    for (const auto & frame : frames) {
+      for (const auto & p : *frame) {
+        window->emplace_back(p.x, p.y, p.z, p.intensity);
+        window->is_dense = window->is_dense && pcl::isFinite(window->back());
+      }
     }
     points = downsample(window);
   }
