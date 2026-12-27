@@ -866,6 +866,235 @@ TEST(MapManagerTest, RefreshesHistoryMapWhenMovingPastLastKeyframe)
   }
 }
 
+TEST(MapManagerTest, RotationUsesCentroidsUntilTranslationStartsHistoryInAcquisitionOrder)
+{
+  MapManager map(1.0, 3, 1.0, 0.1, false, {}, {}, {}, true, 5, true, 64);
+  const std::array positions{0.0, 0.1, 0.2, 1.5};
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose.topLeftCorner<3, 3>() =
+      Eigen::AngleAxisd(0.3 * i, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    pose(0, 3) = positions[i];
+    const Eigen::Vector3f point = (pose.inverse() *
+      Eigen::Vector4d(0.2 + i * 0.1, 0.5, 0.5, 1.0)).head<3>().cast<float>();
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(point.x(), point.y(), point.z(), static_cast<float>(i));
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), 1u);
+    EXPECT_EQ(completed->uses_history, i == 3);
+    EXPECT_NEAR(completed->points->front().x, i == 3 ? 0.2 : 0.2 + 0.05 * i, 1e-6);
+  }
+}
+
+TEST(MapManagerTest, MatchedTranslationStartsHistoryAndFailedBuildsPreserveIt)
+{
+  std::binary_semaphore finished(0);
+  MapManager map(0.25, 2, 1.0, 0.1, false, {}, {}, [&] {finished.release();}, true, 0, true, 64);
+  auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.1f, 0.5f, 0.5f, 0.f);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  map.add_map_points(scan, pose, 1, true);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto initial = map.take_local_map();
+  ASSERT_TRUE(initial);
+  EXPECT_FALSE(initial->uses_history);
+  pose(0, 3) = 0.3;
+  map.add_map_points(scan, pose, 2, false, true);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto translated = map.take_local_map();
+  ASSERT_TRUE(translated);
+  EXPECT_TRUE(translated->uses_history);
+  pose(0, 3) = 2.0;
+  map.add_map_points(std::make_shared<const PointCloud>(), pose, 3);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  EXPECT_FALSE(map.take_local_map());
+  pose(0, 3) = 0.3;
+  pose.topLeftCorner<3, 3>() =
+    Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  map.add_map_points(scan, pose, 4);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto rotated = map.take_local_map();
+  ASSERT_TRUE(rotated);
+  EXPECT_TRUE(rotated->uses_history);
+}
+
+TEST(LioConfigTest, PositionalInitializationPreservesTheImuFields)
+{
+  constexpr AinLio::LioConfig config{
+    1., 1.e-4, 20, 0.25, 10, 4, 1., 0.15, 0.25, 20, 0, true, 9.80665, 1.};
+  EXPECT_DOUBLE_EQ(config.gravity, 9.80665);
+  EXPECT_DOUBLE_EQ(config.imu_calibration_time, 1.);
+  EXPECT_EQ(config.voxel_history_capacity, 0);
+  EXPECT_FALSE(config.compensate_imu_rotation);
+}
+
+TEST(MapManagerTest, FailedBuildKeepsCommittedSamplesAndDiscardsProvisionalOnes)
+{
+  const auto check = [](int window, int capacity) {
+      std::binary_semaphore finished(0);
+      const auto prepare = [attempt = 0](const PointCloudConstPtr &) mutable {
+          if (++attempt == 3) {
+            throw std::runtime_error("target preparation failed");
+          }
+          return std::unique_ptr<MapManager::Registration>{};
+        };
+      MapManager map(1.0, window, 0.0, 0.0, false, {}, prepare, [&] {finished.release();},
+        true, 0, true, capacity);
+      const auto observe = [&](double offset, int stamp) {
+          auto scan = std::make_shared<PointCloud>();
+          scan->emplace_back(0.1f, 0.f, 0.f, static_cast<float>(stamp));
+          Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+          pose(0, 3) = offset;
+          map.add_map_points(scan, pose, stamp, stamp == 1);
+          if (!finished.try_acquire_for(2s)) {
+            ADD_FAILURE() << "map notification missing";
+          }
+          return map.take_local_map();
+        };
+      ASSERT_TRUE(observe(0.0, 1));
+      ASSERT_TRUE(observe(1.0, 2));
+      EXPECT_FALSE(observe(2.0, 3));
+      const auto revisit = observe(0.3, 4);
+      ASSERT_TRUE(revisit);
+      ASSERT_EQ(revisit->points->size(), static_cast<std::size_t>(window));
+      EXPECT_FLOAT_EQ(revisit->points->front().x, 0.1f);
+      EXPECT_FLOAT_EQ(revisit->points->front().intensity, 1.f);
+      const auto retry = observe(2.3, 5);
+      ASSERT_TRUE(retry);
+      EXPECT_FLOAT_EQ(retry->points->back().x, 2.4f);
+      EXPECT_FLOAT_EQ(retry->points->back().intensity, 5.f);
+    };
+  check(1, 2);
+  check(2, 1);
+  check(1, 64);
+}
+
+TEST(MapManagerTest, TranslationDoesNotReviveEvictedPointsOutsideTheActiveWindow)
+{
+  MapManager map(1.0, 1, 1.0, 0.1, false, {}, {}, {}, true, 2, true, 1);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  const auto observe = [&](float x, int stamp) {
+      auto scan = std::make_shared<PointCloud>();
+      scan->emplace_back(x, 0.f, 0.f, 0.f);
+      map.add_map_points(scan, pose, stamp, stamp == 1);
+      return wait_for_map(map);
+    };
+  ASSERT_TRUE(observe(0.1f, 1));
+  pose.topLeftCorner<3, 3>() = Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  ASSERT_TRUE(observe(1.1f, 2));
+  pose(0, 3) = 2.0;
+  const auto moved = observe(-1.6f, 3);
+  ASSERT_TRUE(moved);
+  ASSERT_EQ(moved->points->size(), 1u);
+  EXPECT_FLOAT_EQ(moved->points->front().x, 0.4f);
+}
+
+TEST(MapManagerTest, VoxelHistoryReusesTheFirstPointOnlyWhenTheVoxelIsVisible)
+{
+  MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 0, true, 64);
+  const std::array offsets{0.0, 0.3, 3.0, 4.0, 0.5};
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.1f, 0.5f, 0.5f, static_cast<float>(i));
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose(0, 3) = offsets[i];
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_TRUE(completed->index);
+    const auto & points = *completed->index->getInputCloud();
+    ASSERT_EQ(points.size(), i < 2 ? 1u : 2u);
+    EXPECT_FLOAT_EQ(points.front().x, i == 3 ? 3.1f : 0.1f);
+    EXPECT_FLOAT_EQ(points.front().intensity, i == 3 ? 2.f : 0.f);
+  }
+}
+
+TEST(MapManagerTest, VoxelHistoryEvictsTheOldestSampleAtCapacity)
+{
+  MapManager map(1.0, 1, 0.0, 0.0, false, {}, {}, {}, false, 0, true, 2);
+  const auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.1f, 0.5f, 0.5f, 0.f);
+  const std::array offsets{0.0, 1.0, 2.0, 1.2, 0.3};
+  const std::array expected{0.1f, 1.1f, 2.1f, 1.1f, 0.4f};
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose(0, 3) = offsets[i];
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), 1u);
+    EXPECT_FLOAT_EQ(completed->points->front().x, expected[i]);
+  }
+}
+
+TEST(MapManagerTest, GrowingHistoryPreservesSamplesAndEvictsInInsertionOrder)
+{
+  for (const int capacity : {5, 64}) {
+    MapManager map(1.0, 1, 0.0, 0.0, false, {}, {}, {}, false, 0, true, capacity);
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.125f, 0.25f, 0.5f, 7.f);
+    const auto observe = [&](int cell, float offset, int stamp) {
+      Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+      pose(0, 3) = cell + offset;
+      map.add_map_points(scan, pose, stamp, stamp == 1);
+      return wait_for_map(map);
+    };
+    for (int cell = 0; cell <= capacity; ++cell) {
+      ASSERT_TRUE(observe(cell, 0.f, cell + 1));
+    }
+    scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.125f, 0.25f, 0.5f, 9.f);
+    for (int cell = 1; cell < capacity; ++cell) {
+      const auto result = observe(cell, 0.25f, capacity + 1 + cell);
+      ASSERT_TRUE(result);
+      ASSERT_EQ(result->points->size(), 1u);
+      EXPECT_FLOAT_EQ(result->points->front().x, cell + 0.125f);
+      EXPECT_FLOAT_EQ(result->points->front().intensity, 7.f);
+    }
+    const auto evicted = observe(0, 0.25f, 2 * capacity + 1);
+    ASSERT_TRUE(evicted);
+    ASSERT_EQ(evicted->points->size(), 1u);
+    EXPECT_FLOAT_EQ(evicted->points->front().x, 0.375f);
+    EXPECT_FLOAT_EQ(evicted->points->front().intensity, 9.f);
+  }
+}
+
+TEST(MapManagerTest, ActiveSamplesSurviveHistoryEvictionAndKeepTheirIntensity)
+{
+  MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 0, true, 9);
+  auto scan = std::make_shared<PointCloud>();
+  for (int i = 0; i < 12; ++i) {
+    scan->emplace_back(i + 0.1f, 0.5f, 0.5f, i + 1.f);
+  }
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  map.add_map_points(scan, pose, 1, true);
+  ASSERT_TRUE(wait_for_map(map));
+
+  auto next = std::make_shared<PointCloud>();
+  next->emplace_back(0.1f, 0.5f, 0.5f, 30.f);
+  for (int i = 2; i <= 3; ++i) {
+    pose(0, 3) = i * 0.1;
+    map.add_map_points(next, pose, i);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), i == 2 ? 12u : 1u);
+    EXPECT_FLOAT_EQ(completed->points->front().x, 0.1f);
+    EXPECT_FLOAT_EQ(completed->points->front().intensity, 1.f);
+  }
+}
+
+TEST(MapManagerTest, VoxelHistoryRejectsNegativeCapacityAndRebuiltMaps)
+{
+  EXPECT_THROW(
+    MapManager(1.0, 2, 0.0, 0.0, false, {}, {}, {}, false, 0, true, -1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    MapManager(1.0, 2, 0.0, 0.0, false, {}, {}, {}, false, 0, false, 1),
+    std::invalid_argument);
+}
+
 TEST(MapManagerTest, IncrementalMapMatchesRebuiltCentroids)
 {
   MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 4, true);

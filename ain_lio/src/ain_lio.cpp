@@ -610,7 +610,7 @@ public:
           [config](const auto & target) {return lio::prepare_registration(config, target);}) :
         nullptr,
       notify_work, smoother_type_ != SmootherType::FactorGraph, config.max_keyframe_history,
-      config.use_incremental_voxel_map),
+      config.use_incremental_voxel_map, config.voxel_history_capacity),
     notify_work_(std::move(notify_work)),
     local_(local),
     timing_(timing),

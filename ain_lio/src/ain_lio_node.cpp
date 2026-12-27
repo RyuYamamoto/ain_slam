@@ -28,6 +28,11 @@ AinLio::LioConfig odometry_config(
   rclcpp::Node & node, AinLio::SmootherType smoother_type)
 {
   const AinLio::LioConfig defaults{};
+  const auto history_capacity = node.declare_parameter<std::int64_t>(
+    "voxel_history_capacity", defaults.voxel_history_capacity);
+  if (!std::in_range<int>(history_capacity)) {
+    throw std::invalid_argument("voxel_history_capacity is out of range");
+  }
   return {
     .max_correspondence_distance = node.declare_parameter<double>("max_correspondence_distance"),
     .transformation_epsilon = node.declare_parameter<double>("transformation_epsilon"),
@@ -67,6 +72,7 @@ AinLio::LioConfig odometry_config(
       "point_to_plane_balance_support", defaults.point_to_plane_balance_support),
     .use_parallel_wall_heading = node.declare_parameter<bool>(
       "use_parallel_wall_heading", defaults.use_parallel_wall_heading),
+    .voxel_history_capacity = static_cast<int>(history_capacity),
     .compensate_imu_rotation = node.declare_parameter<bool>(
       "compensate_imu_rotation", defaults.compensate_imu_rotation)};
 }
