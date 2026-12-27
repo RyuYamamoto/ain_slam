@@ -431,7 +431,8 @@ PointToPlaneFactor::PointToPlaneFactor(gtsam::Key key, const PointToPlaneObserva
     coefficients.block<1, 3>(row, 9) = residual.weight * residual.normal.transpose();
     coefficients(row, 12) = -residual.weight * residual.normal.dot(residual.center);
   }
-  coefficients_ = Eigen::HouseholderQR<gtsam::Matrix>(coefficients).matrixQR()
+  const Eigen::HouseholderQR<Eigen::Ref<gtsam::Matrix>> qr(coefficients);
+  coefficients_ = qr.matrixQR()
     .topRows(std::min<Eigen::Index>(coefficients.rows(), 13)).triangularView<Eigen::Upper>();
   if (wall_heading_) {
     if (observation.rank() < 6) {
