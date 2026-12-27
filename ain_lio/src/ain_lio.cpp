@@ -637,6 +637,9 @@ public:
   std::optional<Result> next(bool & consumed)
   {
     consumed = false;
+    if (smoother_type_ != SmootherType::FactorGraph && maps_.update_pending()) {
+      return std::nullopt;
+    }
     if (initial_scan_) {
       adopt(maps_.take_local_map());
       if (initial_scan_) {

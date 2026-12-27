@@ -28,6 +28,8 @@
 
 #include <Eigen/Eigenvalues>
 
+#include <semaphore>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -246,6 +248,23 @@ struct ReleaseGate
   BuildGate & gate;
   ~ReleaseGate() {gate.release_through(std::numeric_limits<std::size_t>::max());}
 };
+
+std::optional<AinLio::Result> process_queued_scan(AinLio & lio)
+{
+  const auto deadline = MapManager::Clock::now() + 2s;
+  while (MapManager::Clock::now() < deadline) {
+    bool consumed = false;
+    auto result = lio.process(&consumed);
+    if (consumed) {
+      return result;
+    }
+    std::this_thread::yield();
+  }
+  bool consumed = false;
+  auto result = lio.process(&consumed);
+  EXPECT_TRUE(consumed);
+  return result;
+}
 
 std::optional<MapManager::CompletedMap> wait_for_map(MapManager & map)
 {
@@ -1033,6 +1052,7 @@ TEST(MapManagerTest, FailedBuildKeepsPreviousKeyframe)
   for (const bool incremental : {false, true}) {
     SCOPED_TRACE(incremental);
     int preparations = 0;
+    std::binary_semaphore finished(0);
     MapManager map(
       0.25, 2, 0.5, 0.1, false, {}, [&preparations](const PointCloudConstPtr & target) {
         if (++preparations == 2) {
@@ -1041,23 +1061,32 @@ TEST(MapManagerTest, FailedBuildKeepsPreviousKeyframe)
         auto registration = std::make_unique<MapManager::Registration>();
         registration->setInputTarget(target);
         return registration;
-      }, {}, false, 0, incremental);
+      }, [&finished] {finished.release();}, false, 0, incremental);
     const PointCloudConstPtr scan(points());
     auto pose = Eigen::Matrix4d(Eigen::Matrix4d::Identity());
     map.add_map_points(scan, pose, 1, true);
-    const auto first = wait_for_map(map);
-    ASSERT_TRUE(first);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    ASSERT_TRUE(map.take_local_map());
+    map.add_map_points(scan, pose, 2);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
     pose(0, 3) = 10.0;
-    map.add_map_points(std::make_shared<const PointCloud>(), pose, 2);
-    EXPECT_FALSE(wait_for_map(map));
+    map.add_map_points(std::make_shared<const PointCloud>(), pose, 3);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
     pose(0, 3) = 20.0;
-    map.add_map_points(scan, pose, 3);
-    EXPECT_FALSE(wait_for_map(map));
-    pose(0, 3) = 30.0;
     map.add_map_points(scan, pose, 4);
-    const auto latest = wait_for_map(map);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
+    pose(0, 3) = 30.0;
+    map.add_map_points(scan, pose, 5);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    const auto latest = map.take_local_map();
     ASSERT_TRUE(latest);
-    EXPECT_EQ(latest->stamp_ns, 4);
+    EXPECT_EQ(latest->stamp_ns, 5);
     ASSERT_TRUE(latest->registration);
     EXPECT_EQ(latest->registration->getInputTarget(), latest->points);
     ASSERT_EQ(latest->keyframe_count, 2u);
@@ -1726,7 +1755,7 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     }
     for (int i = 3; i <= 13; ++i) {
       feed(i, distant);
-      result = lio.process();
+      result = process_queued_scan(lio);
       if (i <= 12) {
         ASSERT_TRUE(result) << i;
         EXPECT_TRUE(result->imu_only);
@@ -1751,8 +1780,14 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     EXPECT_TRUE(result->covariance->allFinite());
     ASSERT_TRUE(gate.wait_until_entered(2));
     feed(17, *hallway);
-    result = lio.process();
+    bool consumed = true;
+    EXPECT_FALSE(lio.process(&consumed));
+    EXPECT_FALSE(consumed);
+    gate.release_through(std::numeric_limits<std::size_t>::max());
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
+    EXPECT_EQ(result->stamp_ns, 101700000001);
+    EXPECT_EQ(result->map_stamp_ns, 101600000001);
     EXPECT_FALSE(result->imu_only);
     ASSERT_TRUE(result->covariance);
     const double along_hallway_variance = (*result->covariance)(0, 0);
@@ -1760,13 +1795,13 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     feed(18, *hallway, {1, 2, 3, 4});
     EXPECT_FALSE(lio.process());
     feed(19, *hallway);
-    result = lio.process();
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
     EXPECT_FALSE(result->imu_only);
     ASSERT_TRUE(result->covariance);
     EXPECT_GT((*result->covariance)(0, 0), along_hallway_variance);
     feed(20, *hallway);
-    result = lio.process();
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
     EXPECT_FALSE(result->imu_only);
   }
@@ -1849,10 +1884,11 @@ TEST_F(AinLioTest, AdoptsPreviousTargetOnlyWhenFallbackMatches)
   EXPECT_FALSE(recovered->imu_only);
   EXPECT_EQ(recovered->map_stamp_ns, stamp(2));
   ASSERT_TRUE(gate.wait_until_entered(4));
+  ASSERT_TRUE(complete(4));
   const auto continued = feed(7, far_corner);
   ASSERT_TRUE(continued);
   EXPECT_FALSE(continued->imu_only);
-  EXPECT_EQ(continued->map_stamp_ns, stamp(2));
+  EXPECT_EQ(continued->map_stamp_ns, stamp(6));
 }
 
 TEST_F(AinLioTest, TracksPastTheInitialMapInATranslationalNullspace)
@@ -1911,19 +1947,11 @@ TEST_F(AinLioTest, TracksPastTheInitialMapInATranslationalNullspace)
     std::optional<AinLio::Result> result;
     for (int scan = 2; scan <= 75; ++scan) {
       feed(scan, hallway);
-      result = lio.process();
-      if (scan == 2) {
-        const auto deadline = MapManager::Clock::now() + 2s;
-        while (!result && MapManager::Clock::now() < deadline) {
-          std::this_thread::sleep_for(1ms);
-          result = lio.process();
-        }
-      }
+      result = process_queued_scan(lio);
       ASSERT_TRUE(result) << scan;
       EXPECT_FALSE(result->imu_only) << scan;
       ASSERT_TRUE(result->covariance);
       EXPECT_TRUE(result->covariance->allFinite()) << scan;
-      std::this_thread::sleep_for(4ms);
     }
     EXPECT_GT(result->map_stamp_ns, 105000000000);
     EXPECT_NEAR(result->pose(0, 3), 13.5 + 0.5 * acceleration_bias * 6.25 * 6.25, 0.05);

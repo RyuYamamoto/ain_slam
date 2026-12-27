@@ -49,6 +49,7 @@ public:
     PointCloudConstPtr points, const Eigen::Matrix4d & pose, std::int64_t stamp_ns,
     bool initial = false, bool require_translation = false);
   std::optional<CompletedMap> take_local_map();
+  bool update_pending();
 
 private:
   class IncrementalVoxelMap;
@@ -70,7 +71,7 @@ private:
   };
 
   void run(std::stop_token stop);
-  void publish(CompletedMap map);
+  void finish(std::optional<CompletedMap> map);
   CompletedMap incorporate(const Request & request);
   bool needs_keyframe(const Request & request) const;
   std::vector<PointCloudConstPtr> local_map_frames(
@@ -92,6 +93,7 @@ private:
   std::mutex mutex_;
   std::condition_variable_any condition_;
   std::optional<Request> pending_;
+  bool building_{false};
   std::optional<CompletedMap> completed_;
   std::size_t replaced_count_{0};
   std::jthread worker_;
