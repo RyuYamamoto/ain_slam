@@ -7,9 +7,9 @@
 #include <fast_gicp/gicp/impl/fast_gicp_impl.hpp>
 #include <pcl/filters/crop_box.h>
 #include <pcl/filters/voxel_grid.h>
+#include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 
-#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
@@ -357,13 +357,22 @@ InputBuffer::InputBuffer(const double max_imu_gap) : max_imu_gap_(max_imu_gap)
 
 void InputBuffer::push(sensor_type::Lidar scan)
 {
+  if (!scan.raw_points || scan.raw_points->empty()) {
+    throw std::invalid_argument("empty LiDAR scan");
+  }
+  if (!scan.time_offsets.empty() && scan.time_offsets.size() != scan.raw_points->size()) {
+    throw std::invalid_argument("LiDAR point and time offset counts differ");
+  }
   const auto stamp = seconds(scan.stamp_ns);
   double begin = stamp;
   double end = stamp;
-  if (!scan.time_offsets.empty()) {
-    const auto [min, max] = std::ranges::minmax(scan.time_offsets);
-    begin += std::min(0.0, min);
-    end += std::max(0.0, max);
+  for (const double offset : scan.time_offsets) {
+    if (!std::isfinite(offset)) {
+      throw std::invalid_argument("non-finite LiDAR point time offset");
+    }
+    const double time = stamp + offset;
+    begin = std::min(begin, time);
+    end = std::max(end, time);
   }
   std::scoped_lock lock(mutex_);
   if (scans_.size() == 20) {
@@ -552,22 +561,33 @@ void deskew(
     relative.push_back({knot.stamp, inverse * knot.pose});
   }
   const auto start = seconds(scan.stamp_ns);
-  tbb::parallel_for(std::size_t{0}, scan.time_offsets.size(), [&](std::size_t index) {
-    const double time = start + scan.time_offsets[index];
-    if (time == start) {
-      return;
-    }
-    const auto upper = std::ranges::lower_bound(relative, time, {}, &PoseAtTime::stamp);
-    const auto next = std::clamp(upper, std::next(relative.begin()), std::prev(relative.end()));
-    const auto previous = std::prev(next);
-    const double fraction = std::clamp(
-      (time - previous->stamp) / (next->stamp - previous->stamp), 0.0, 1.0);
-    const auto rotation = previous->pose.unit_quaternion().slerp(fraction, next->pose.unit_quaternion());
-    const Eigen::Vector3d translation =
-      previous->pose.translation() + fraction * (next->pose.translation() - previous->pose.translation());
-    auto position = (*scan.raw_points)[index].getVector3fMap();
-    position = (rotation * position.cast<double>() + translation).cast<float>();
-  });
+  tbb::parallel_for(
+    tbb::blocked_range<std::size_t>(0, scan.time_offsets.size(), 512),
+    [&](const tbb::blocked_range<std::size_t> & range) {
+      auto index = range.begin();
+      while (index < range.end()) {
+        const auto offset = scan.time_offsets[index];
+        const double time = start + offset;
+        if (time == start) {
+          ++index;
+          continue;
+        }
+        const auto upper = std::ranges::lower_bound(relative, time, {}, &PoseAtTime::stamp);
+        const auto next = std::clamp(upper, std::next(relative.begin()), std::prev(relative.end()));
+        const auto previous = std::prev(next);
+        const double fraction = std::clamp(
+          (time - previous->stamp) / (next->stamp - previous->stamp), 0.0, 1.0);
+        const auto rotation = previous->pose.unit_quaternion().slerp(
+          fraction, next->pose.unit_quaternion());
+        const Eigen::Vector3d translation =
+          previous->pose.translation() +
+          fraction * (next->pose.translation() - previous->pose.translation());
+        do {
+          auto position = (*scan.raw_points)[index++].getVector3fMap();
+          position = (rotation * position.cast<double>() + translation).cast<float>();
+        } while (index < range.end() && scan.time_offsets[index] == offset);
+      }
+    });
 }
 
 std::unique_ptr<MapManager::Registration> prepare_registration(
@@ -593,6 +613,7 @@ public:
     std::function<void()> notify_work)
   : inputs(config.max_imu_gap),
     gravity_(config.gravity),
+    compensate_imu_rotation_(config.compensate_imu_rotation),
     max_pose_correction_translation_(config.max_pose_correction_translation),
     max_pose_correction_rotation_(config.max_pose_correction_rotation),
     smoother_type_(config.smoother_type),
@@ -609,7 +630,7 @@ public:
           [config](const auto & target) {return lio::prepare_registration(config, target);}) :
         nullptr,
       notify_work, smoother_type_ != SmootherType::FactorGraph, config.max_keyframe_history,
-      config.use_incremental_voxel_map),
+      config.use_incremental_voxel_map, config.voxel_history_capacity),
     notify_work_(std::move(notify_work)),
     local_(local),
     timing_(timing),
@@ -636,6 +657,9 @@ public:
   std::optional<Result> next(bool & consumed)
   {
     consumed = false;
+    if (smoother_type_ != SmootherType::FactorGraph && maps_.update_pending()) {
+      return std::nullopt;
+    }
     if (initial_scan_) {
       adopt(maps_.take_local_map());
       if (initial_scan_) {
@@ -686,7 +710,8 @@ public:
       }
       predicted_map_from_base.topRightCorner<3, 1>() += displacement;
       lio::deskew_initial(
-        scan->points, scan->imu, gravity_, predicted_map_from_base, estimator_->bias(), velocity);
+        scan->points, scan->imu, gravity_, predicted_map_from_base, estimator_->bias(), velocity,
+        compensate_imu_rotation_);
     } else {
       predicted_map_from_base = estimator_->prepare_scan(scan->points, scan->imu, scan->wheel_travel);
     }
@@ -731,13 +756,14 @@ public:
         }
       }
     }
+    const auto update_start = MapManager::Clock::now();
     const bool map_matched = matched_map_from_base.has_value();
     if (!map_matched) {
       wall_heading_ = {};
     }
     if (scan->imu_gap) {
       if (!map_matched) {
-        if (!withholding_) {
+        if (!withholding_ || timing_) {
           std::fprintf(stderr, "IMU gap: relocalization failed at %lld; withholding odometry\n",
             static_cast<long long>(stamp_ns));
         }
@@ -748,7 +774,8 @@ public:
       if (!point_to_plane) {
         const auto bias = estimator_->bias();
         const Eigen::Vector3d velocity = estimator_->velocity();
-        estimator_.emplace(gravity_, smoother_type_);
+        estimator_.emplace(gravity_, smoother_type_, lio::FixedLagEstimator::default_lag,
+          compensate_imu_rotation_);
         estimator_->initialize(stamp, *matched_map_from_base, bias, 0.1, 1.0, velocity);
       }
       map_from_base = *matched_map_from_base;
@@ -769,6 +796,11 @@ public:
     state_stamp_ = stamp;
     last_map_from_base_ = map_from_base;
     const auto request_start = MapManager::Clock::now();
+    if (timing_) {
+      std::fprintf(stderr, "estimator_timing %lld update_ms=%.6f\n",
+        static_cast<long long>(stamp_ns),
+        lio::milliseconds(match.update_duration + (request_start - update_start)));
+    }
     if (map_matched) {
       target_matched_ = true;
       last_lidar_stamp_ = stamp;
@@ -796,7 +828,7 @@ public:
         point_to_plane ? estimator_->window_size() : 0);
     }
     if (!map_matched && !within_map_loss_limit) {
-      if (!withholding_) {
+      if (!withholding_ || timing_) {
         std::fprintf(stderr, "IMU-only publish interval exceeded at %lld; withholding odometry\n",
           static_cast<long long>(stamp_ns));
       }
@@ -827,7 +859,8 @@ private:
   {
     std::int64_t stamp_ns{};
     std::unique_ptr<MapManager::Registration> registration;
-    std::unique_ptr<const pcl::KdTreeFLANN<PointType>> index;
+    std::unique_ptr<const lio::PointToPlaneIndex> index;
+    bool uses_history{};
   };
 
   struct ScanMatch
@@ -835,6 +868,7 @@ private:
     std::optional<Eigen::Matrix4d> map_from_base;
     std::optional<lio::PointToPlaneObservation> point_to_plane;
     MapManager::Clock::duration align_duration{};
+    MapManager::Clock::duration update_duration{};
   };
 
   ScanMatch match_scan(
@@ -847,6 +881,7 @@ private:
       auto fallback =
         match_local_map(*previous_target_, scan, stamp, source, predicted_map_from_base, true);
       fallback.align_duration += match.align_duration;
+      fallback.update_duration += match.update_duration;
       if (fallback.map_from_base) {
         if (timing_) {
           std::fprintf(stderr, "map_fallback %lld map=%lld rejected_map=%lld\n",
@@ -858,6 +893,7 @@ private:
         match = std::move(fallback);
       } else {
         match.align_duration = fallback.align_duration;
+        match.update_duration = fallback.update_duration;
       }
     }
     if (match.map_from_base) {
@@ -876,11 +912,43 @@ private:
     const double max_rotation =
       scan.imu_gap ? std::numbers::pi / 4.0 : max_pose_correction_rotation_;
     const auto start = MapManager::Clock::now();
+    std::optional<lio::PointToPlaneObservation> initial;
     if (target.index) {
-      match.point_to_plane = lio::match_point_to_plane(
-        *source, *target.index, gtsam::Pose3(predicted_map_from_base),
-        point_to_plane_min_information_, point_to_plane_min_information_ratio_,
-        correspondence_threads_, point_to_plane_balance_support_);
+      std::optional<lio::PointToPlaneIndex::Scan> repeated;
+      if (target.uses_history && !scan.imu_gap && !require_full_rank) {
+        repeated.emplace(*source, *target.index);
+      }
+      const auto associate = [&](const gtsam::Pose3 & pose) {
+          if (repeated) {
+            return repeated->match(
+              pose, point_to_plane_min_information_, point_to_plane_min_information_ratio_,
+              correspondence_threads_, point_to_plane_balance_support_);
+          }
+          return lio::match_point_to_plane(
+            *source, *target.index, pose, point_to_plane_min_information_,
+            point_to_plane_min_information_ratio_, correspondence_threads_,
+            point_to_plane_balance_support_);
+        };
+      match.point_to_plane = associate(gtsam::Pose3(predicted_map_from_base));
+      if (repeated) {
+        constexpr int max_reassociations = 2;
+        for (int pass = 0; pass < max_reassociations; ++pass) {
+          const auto pose = match.point_to_plane->reassociation_pose();
+          if (!pose || !lio::pose_correction(predicted_map_from_base, pose->matrix()).within(
+              max_translation, max_rotation))
+          {
+            break;
+          }
+          auto refined = associate(*pose);
+          if (refined.rank() != 6) {
+            break;
+          }
+          if (!initial) {
+            initial = std::move(match.point_to_plane);
+          }
+          match.point_to_plane = std::move(refined);
+        }
+      }
     } else if (source->size() >= 3) {
       target.registration->setInputSource(source);
       PointCloud aligned;
@@ -903,8 +971,8 @@ private:
       }
     }
     match.align_duration = MapManager::Clock::now() - start;
-    if (match.point_to_plane) {
-      const Eigen::Index minimum_rank = require_full_rank ? 6 : 1;
+    while (match.point_to_plane) {
+      const Eigen::Index minimum_rank = require_full_rank || initial ? 6 : 1;
       auto wall_trial = wall_heading_;
       if (use_parallel_wall_heading_ && !scan.imu_gap && !require_full_rank) {
         gtsam::Rot3 imu_delta;
@@ -923,6 +991,7 @@ private:
       if (match.point_to_plane->wall_heading) {
         saved_directions = match.point_to_plane->directions;
       }
+      const auto update_start = MapManager::Clock::now();
       match.map_from_base = estimator_->update(
         stamp, predicted_map_from_base, *match.point_to_plane, max_translation, max_rotation,
         scan.imu_gap, minimum_rank, scan.wheel_travel);
@@ -934,12 +1003,18 @@ private:
           scan.imu_gap, minimum_rank, scan.wheel_travel);
         wall_trial = {};
       }
+      match.update_duration += MapManager::Clock::now() - update_start;
       if (match.map_from_base) {
         wall_heading_ = scan.imu_gap || require_full_rank ? lio::ParallelWallHeading{} : wall_trial;
         if (timing_ && match.point_to_plane->wall_heading) {
           std::fprintf(stderr, "wall_heading %lld\n", static_cast<long long>(stamp_ns));
         }
+        break;
       }
+      if (!initial) {
+        break;
+      }
+      match.point_to_plane = std::exchange(initial, std::nullopt);
     }
     return match;
   }
@@ -996,7 +1071,8 @@ private:
       map_from_base = initial_pose_->pose;
     }
 
-    lio::deskew_initial(scan.points, scan.imu, gravity_, map_from_base, calibration_.bias());
+    lio::deskew_initial(scan.points, scan.imu, gravity_, map_from_base, calibration_.bias(),
+      Eigen::Vector3d::Zero(), compensate_imu_rotation_);
     maps_.add_map_points(
       std::move(scan.points.raw_points), map_from_base, scan.points.stamp_ns, true);
     initial_scan_ = InitialScan{scan.points.stamp_ns, map_from_base};
@@ -1017,13 +1093,15 @@ private:
       previous_target_.emplace(std::move(target_));
     }
     target_matched_ = false;
-    target_ = MatchingTarget{map->stamp_ns, std::move(map->registration), std::move(map->index)};
+    target_ = MatchingTarget{
+      map->stamp_ns, std::move(map->registration), std::move(map->index), map->uses_history};
     const auto end = MapManager::Clock::now();
     if (initial_scan_) {
       state_stamp_ = lio::seconds(initial_scan_->stamp_ns);
       last_lidar_stamp_ = *state_stamp_;
       last_map_from_base_ = initial_scan_->map_from_base;
-      estimator_.emplace(gravity_, smoother_type_);
+      estimator_.emplace(gravity_, smoother_type_, lio::FixedLagEstimator::default_lag,
+        compensate_imu_rotation_);
       estimator_->initialize(*state_stamp_, last_map_from_base_, calibration_.bias());
       initial_scan_.reset();
       initial_pose_.reset();
@@ -1057,6 +1135,7 @@ private:
   }
 
   double gravity_;
+  bool compensate_imu_rotation_;
   double max_pose_correction_translation_;
   double max_pose_correction_rotation_;
   SmootherType smoother_type_;

@@ -28,6 +28,11 @@ AinLio::LioConfig odometry_config(
   rclcpp::Node & node, AinLio::SmootherType smoother_type)
 {
   const AinLio::LioConfig defaults{};
+  const auto history_capacity = node.declare_parameter<std::int64_t>(
+    "voxel_history_capacity", defaults.voxel_history_capacity);
+  if (!std::in_range<int>(history_capacity)) {
+    throw std::invalid_argument("voxel_history_capacity is out of range");
+  }
   return {
     .max_correspondence_distance = node.declare_parameter<double>("max_correspondence_distance"),
     .transformation_epsilon = node.declare_parameter<double>("transformation_epsilon"),
@@ -66,7 +71,10 @@ AinLio::LioConfig odometry_config(
     .point_to_plane_balance_support = node.declare_parameter<bool>(
       "point_to_plane_balance_support", defaults.point_to_plane_balance_support),
     .use_parallel_wall_heading = node.declare_parameter<bool>(
-      "use_parallel_wall_heading", defaults.use_parallel_wall_heading)};
+      "use_parallel_wall_heading", defaults.use_parallel_wall_heading),
+    .voxel_history_capacity = static_cast<int>(history_capacity),
+    .compensate_imu_rotation = node.declare_parameter<bool>(
+      "compensate_imu_rotation", defaults.compensate_imu_rotation)};
 }
 
 Eigen::Vector4f crop_bound(rclcpp::Node & node, const std::string & prefix)
@@ -241,6 +249,7 @@ AinLioNode::AinLioNode(const rclcpp::NodeOptions & options)
   rclcpp::SubscriptionOptions scans;
   rclcpp::SubscriptionOptions imu;
   scans.qos_overriding_options = {rclcpp::QosPolicyKind::Reliability};
+  imu.qos_overriding_options = {rclcpp::QosPolicyKind::Reliability, rclcpp::QosPolicyKind::History};
   scans.callback_group = create_callback_group(exclusive);
   imu.callback_group = create_callback_group(exclusive);
   subscriptions_ = {
@@ -510,16 +519,10 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
     return;
   }
 
-  PointCloud cloud;
-  pcl::fromROSMsg(msg, cloud);
-  if (cloud.empty() || (!scan.time_offsets.empty() && cloud.size() != scan.time_offsets.size())) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), steady_clock_, 1000, "Discarding scan: point count does not match input layout");
-    return;
-  }
-
   scan.raw_points = std::make_unique<PointCloud>();
-  pcl::transformPointCloud(cloud, *scan.raw_points, transform->matrix().cast<float>().eval());
+  auto & cloud = *scan.raw_points;
+  pcl::fromROSMsg(msg, cloud);
+  pcl::transformPointCloud(cloud, cloud, transform->matrix().cast<float>().eval());
   const auto accepted = std::chrono::steady_clock::now();
   RCLCPP_DEBUG(
     get_logger(), "scan_received %lld conversion_ms=%.6f received_ns=%lld steady_ns=%lld",
@@ -529,7 +532,12 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
       received.time_since_epoch()).count()),
     static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
       accepted.time_since_epoch()).count()));
-  lio_->insert_points(std::move(scan));
+  try {
+    lio_->insert_points(std::move(scan));
+  } catch (const std::invalid_argument & error) {
+    RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 1000, "Discarding scan: %s", error.what());
+    return;
+  }
   RCLCPP_DEBUG(get_logger(), "accepted %d %u", msg.header.stamp.sec, msg.header.stamp.nanosec);
 }
 
@@ -542,7 +550,9 @@ void AinLioNode::callback_imu(const sensor_msgs::msg::Imu & msg)
 
   const auto & a = msg.linear_acceleration;
   const auto & w = msg.angular_velocity;
-  lio_->insert_imu({rclcpp::Time(msg.header.stamp).seconds(),
+  const rclcpp::Time stamp(msg.header.stamp);
+  RCLCPP_DEBUG(get_logger(), "imu_header %lld", static_cast<long long>(stamp.nanoseconds()));
+  lio_->insert_imu({stamp.seconds(),
     transform->linear() * Eigen::Vector3d(a.x, a.y, a.z),
     transform->linear() * Eigen::Vector3d(w.x, w.y, w.z)});
 }

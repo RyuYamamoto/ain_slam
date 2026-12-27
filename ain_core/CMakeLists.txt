@@ -6,10 +6,12 @@ find_package(Eigen3 REQUIRED CONFIG)
 find_package(GTSAM REQUIRED CONFIG)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(PCL REQUIRED COMPONENTS common kdtree)
+find_package(flann REQUIRED CONFIG)
 
 add_library(${PROJECT_NAME} SHARED
   src/fixed_lag_smoother.cpp
   src/point_to_plane.cpp
+  src/point_to_plane_index.cpp
 )
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17 PRIVATE cxx_std_20)
 set_target_properties(${PROJECT_NAME} PROPERTIES CXX_EXTENSIONS OFF)
@@ -22,7 +24,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 )
 target_link_libraries(${PROJECT_NAME}
   PUBLIC Eigen3::Eigen gtsam pcl_common pcl_kdtree
-  PRIVATE OpenMP::OpenMP_CXX
+  PRIVATE OpenMP::OpenMP_CXX flann::flann_cpp
 )
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})

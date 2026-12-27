@@ -9,6 +9,8 @@
 #include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/point_types.h>
 
+#include <array>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -41,8 +43,62 @@ struct PointToPlaneObservation
   std::optional<WallHeadingObservation> wall_heading{};
 
   Eigen::Index rank() const {return directions.cols();}
+  std::optional<gtsam::Pose3> reassociation_pose() const;
   void restrict_directions(const gtsam::Pose3 & pose);
 };
+
+class PointToPlaneIndex
+{
+public:
+  using Cloud = pcl::PointCloud<pcl::PointXYZI>;
+  explicit PointToPlaneIndex(const Cloud::Ptr & cloud);
+  ~PointToPlaneIndex();
+  const Cloud::ConstPtr & getInputCloud() const {return cloud_;}
+
+  class Scan;
+
+  class Search
+  {
+  public:
+    explicit Search(const PointToPlaneIndex & target);
+    ~Search();
+    std::size_t nearest_five(const pcl::PointXYZI & point);
+    std::optional<float> nearest_five_with_bound(const pcl::PointXYZI & point);
+    std::array<std::size_t, 5> indices;
+    std::array<float, 5> distances;
+
+  private:
+    struct Workspace;
+    const PointToPlaneIndex & target_;
+    std::unique_ptr<Workspace> workspace_;
+  };
+
+private:
+  struct Tree;
+  Cloud::ConstPtr cloud_;
+  std::unique_ptr<Tree> tree_;
+};
+
+class PointToPlaneIndex::Scan
+{
+public:
+  Scan(const Cloud & source, const PointToPlaneIndex & target);
+  ~Scan();
+  PointToPlaneObservation match(
+    const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
+    int threads, bool balance_support);
+
+private:
+  struct Neighborhood;
+  const Cloud & source_;
+  const PointToPlaneIndex & target_;
+  std::vector<Neighborhood> neighborhoods_;
+};
+
+PointToPlaneObservation match_point_to_plane(
+  const pcl::PointCloud<pcl::PointXYZI> & source, const PointToPlaneIndex & target,
+  const gtsam::Pose3 & reference, double min_information, double min_information_ratio,
+  int threads, bool balance_support = false);
 
 // The target tree must already have an input cloud.
 PointToPlaneObservation match_point_to_plane(

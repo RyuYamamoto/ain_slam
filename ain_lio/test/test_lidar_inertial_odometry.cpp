@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "lidar_inertial_odometry/lidar_inertial_odometry_node.hpp"
+#include "lidar_inertial_odometry/lidar_inertial_odometry.hpp"
 #include "odometry_internal.hpp"
 #include "ain_core/fixed_lag_smoother.hpp"
 #include "ain_core/point_to_plane.hpp"
@@ -28,77 +28,18 @@
 
 #include <Eigen/Eigenvalues>
 
-class LioNode : public testing::Test
-{
-  void SetUp() override
-  {
-    const char * args[]{"test_lio_node", "--ros-args", "--disable-external-lib-logs"};
-    rclcpp::init(3, args);
-  }
-
-  void TearDown() override
-  {
-    rclcpp::shutdown();
-  }
-};
-
-TEST_F(LioNode, ScanReliabilityCanBeOverriddenOnTheRemappedTopic)
-{
-  rclcpp::NodeOptions options;
-  options.arguments(
-    {"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "points_raw:=/lidar/points"});
-  options.append_parameter_override("use_local_coordinates", true);
-  const auto check = [&options](rclcpp::ReliabilityPolicy expected) {
-      const auto node = std::make_shared<AinLioNode>(options);
-      const auto endpoints = node->get_subscriptions_info_by_topic("/lidar/points");
-      ASSERT_EQ(endpoints.size(), 1u);
-      EXPECT_EQ(endpoints.front().qos_profile().reliability(), expected);
-    };
-  check(rclcpp::ReliabilityPolicy::BestEffort);
-  options.append_parameter_override(
-    "qos_overrides./lidar/points.subscription.reliability", std::string{"reliable"});
-  check(rclcpp::ReliabilityPolicy::Reliable);
-}
-
-TEST_F(LioNode, SlamOutputsAreOptInWithoutReplacingExistingPublishers)
-{
-  rclcpp::NodeOptions options;
-  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH});
-  options.append_parameter_override("use_local_coordinates", true);
-  const auto default_node = std::make_shared<AinLioNode>(options);
-  EXPECT_FALSE(default_node->get_parameter("publish_lio_scan").as_bool());
-  EXPECT_FALSE(default_node->get_parameter("publish_tf").as_bool());
-  const auto own_topics = [](const auto & node) {
-      return node->get_node_graph_interface()->get_publisher_names_and_types_by_node(
-        node->get_name(), node->get_namespace());
-    };
-  EXPECT_TRUE(own_topics(default_node).contains("/pose_stamped"));
-  EXPECT_TRUE(own_topics(default_node).contains("/deskew_scan"));
-  EXPECT_FALSE(own_topics(default_node).contains("/lio_scan"));
-  EXPECT_FALSE(own_topics(default_node).contains("/tf"));
-  options.arguments({"--ros-args", "--params-file", LIO_CONFIG_PATH, "-r", "__node:=lio_with_slam"});
-  options.append_parameter_override("publish_lio_scan", true);
-  options.append_parameter_override("publish_tf", true);
-  const auto slam_node = std::make_shared<AinLioNode>(options);
-  EXPECT_TRUE(own_topics(slam_node).contains("/pose_stamped"));
-  EXPECT_TRUE(own_topics(slam_node).contains("/deskew_scan"));
-  EXPECT_TRUE(own_topics(slam_node).contains("/tf"));
-  const auto topics = own_topics(slam_node);
-  ASSERT_TRUE(topics.contains("/lio_scan"));
-  EXPECT_EQ(topics.at("/lio_scan"), std::vector<std::string>{"ain_lio/msg/LioScan"});
-}
-
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -108,37 +49,8 @@ using namespace std::chrono_literals;
 namespace
 {
 
-using sensor_msgs::msg::PointCloud2;
-using sensor_msgs::msg::PointField;
 using gtsam::symbol_shorthand::X;
 using Matrix6d = Eigen::Matrix<double, 6, 6>;
-
-PointField field(const std::string & name, std::uint32_t offset, std::uint8_t datatype)
-{
-  PointField result;
-  result.name = name;
-  result.offset = offset;
-  result.datatype = datatype;
-  result.count = 1;
-  return result;
-}
-
-template<class T>
-PointCloud2 timed_cloud(const char * name, std::uint8_t type, T first, T second)
-{
-  PointCloud2 cloud;
-  cloud.width = 1;
-  cloud.height = 2;
-  cloud.point_step = 20;
-  cloud.row_step = 24;
-  cloud.fields = {
-    field("x", 0, PointField::FLOAT32), field("y", 4, PointField::FLOAT32),
-    field("z", 8, PointField::FLOAT32), field(name, 12, type)};
-  cloud.data.resize(cloud.height * cloud.row_step);
-  std::memcpy(cloud.data.data() + 12, &first, sizeof(T));
-  std::memcpy(cloud.data.data() + cloud.row_step + 12, &second, sizeof(T));
-  return cloud;
-}
 
 std::unique_ptr<PointCloud> points()
 {
@@ -184,6 +96,23 @@ struct ReleaseGate
   BuildGate & gate;
   ~ReleaseGate() {gate.release_through(std::numeric_limits<std::size_t>::max());}
 };
+
+std::optional<AinLio::Result> process_queued_scan(AinLio & lio)
+{
+  const auto deadline = MapManager::Clock::now() + 2s;
+  while (MapManager::Clock::now() < deadline) {
+    bool consumed = false;
+    auto result = lio.process(&consumed);
+    if (consumed) {
+      return result;
+    }
+    std::this_thread::yield();
+  }
+  bool consumed = false;
+  auto result = lio.process(&consumed);
+  EXPECT_TRUE(consumed);
+  return result;
+}
 
 std::optional<MapManager::CompletedMap> wait_for_map(MapManager & map)
 {
@@ -285,74 +214,19 @@ protected:
   }
 };
 
-TEST(PointTime, SupportedFieldsPreserveRowOrderAndScale)
+TEST_F(AinLioTest, RejectsMalformedScansBeforeNotifyingTheConsumer)
 {
-  for (const auto * name : {"t", "time_stamp"}) {
-    const auto cloud = timed_cloud(name, PointField::UINT32, 5u, 100005u);
-    const auto offsets = AinLioNode::read_time_offsets(cloud);
-    ASSERT_EQ(offsets.size(), 2u);
-    EXPECT_DOUBLE_EQ(offsets.front(), 0.0);
-    EXPECT_DOUBLE_EQ(offsets.back(), 100000.0 * 1e-9f);
-  }
-  const auto float_cloud = timed_cloud("time", PointField::FLOAT32, 1.0f, 1.125f);
-  EXPECT_EQ(AinLioNode::read_time_offsets(float_cloud),
-    (std::vector<double>{0.0, 0.125}));
-  const auto double_cloud = timed_cloud("timestamp", PointField::FLOAT64, 1e9, 1e9 + 0.125);
-  EXPECT_EQ(AinLioNode::read_time_offsets(double_cloud),
-    (std::vector<double>{0.0, 0.125}));
-  auto absolute_ns = timed_cloud("timestamp", PointField::FLOAT64, 1.5e18, 1.5e18 + 5e7);
-  const auto expected = (1.5e18 + 5e7) * 1e-9f - 1.5e18 * 1e-9f;
-  EXPECT_EQ(AinLioNode::read_time_offsets(absolute_ns),
-    (std::vector<double>{0.0, expected}));
-  absolute_ns.fields.push_back(field("time", 12, PointField::FLOAT32));
-  EXPECT_DOUBLE_EQ(AinLioNode::read_time_offsets(absolute_ns).back(), expected);
-  absolute_ns.fields.resize(3);
-  EXPECT_TRUE(AinLioNode::read_time_offsets(absolute_ns).empty());
-}
-
-TEST(PointTime, RejectsEmptyWrongTypeTruncatedAndNonFiniteData)
-{
-  auto cloud = timed_cloud("time", PointField::UINT32, 0u, 1u);
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = timed_cloud("time", PointField::FLOAT32, 0.0f, std::numeric_limits<float>::infinity());
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = timed_cloud("time", PointField::FLOAT32, 0.0f, 1.0f);
-  cloud.fields.back().offset = 18;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud.fields.back().offset = 12;
-  cloud.data.pop_back();
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud.width = 0;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-}
-
-TEST(PointTime, RejectsMalformedPointLayoutBeforePclConversion)
-{
-  const auto valid = timed_cloud("t", PointField::UINT32, 0u, 1u);
-  auto cloud = valid;
-  cloud.fields[0].datatype = PointField::UINT32;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = valid;
-  cloud.fields[0].count = 2;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = valid;
-  cloud.fields[0].offset = 18;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = valid;
-  cloud.fields.erase(cloud.fields.begin());
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = valid;
-  cloud.fields.push_back(field("intensity", 18, PointField::FLOAT32));
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud.fields.back().datatype = PointField::UINT16;
-  EXPECT_EQ(AinLioNode::read_time_offsets(cloud).size(), 2u);
-  cloud = valid;
-  cloud.is_bigendian = !cloud.is_bigendian;
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
-  cloud = valid;
-  cloud.row_step = 19;
-  cloud.data.resize(cloud.height * cloud.row_step);
-  EXPECT_THROW(AinLioNode::read_time_offsets(cloud), std::invalid_argument);
+  int notifications = 0;
+  AinLio lio(config(), true, false, {}, [&notifications] {++notifications;});
+  EXPECT_THROW(lio.insert_points({0, {}, nullptr}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {}, std::make_unique<PointCloud>()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0}, points()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0, 0.01, 0.02}, points()}), std::invalid_argument);
+  EXPECT_THROW(lio.insert_points({0, {0.0, std::numeric_limits<double>::quiet_NaN()}, points()}),
+    std::invalid_argument);
+  EXPECT_EQ(notifications, 0);
+  lio.insert_points({0, {}, points()});
+  EXPECT_EQ(notifications, 1);
 }
 
 TEST(InputBuffer, WaitsForTailAndKeepsOverlappingHistory)
@@ -446,6 +320,62 @@ TEST(Deskew, UsesImuTranslationAndRotationAtUnorderedPointTimes)
   EXPECT_NEAR((*scan.raw_points)[1].x, 1.0f, 1e-6);
   EXPECT_NEAR((*scan.raw_points)[1].y, 3.0f, 1e-6);
   EXPECT_NEAR((*scan.raw_points)[2].x, 0.5 + std::sqrt(8.0), 1e-6);
+}
+
+TEST(Deskew, PreservesPointOrderAcrossRepeatedTimesAndBlockBoundaries)
+{
+  auto cloud = std::make_unique<PointCloud>();
+  std::vector<double> offsets(2051, 0.25);
+  offsets[0] = -0.25;
+  offsets[1] = -0.25;
+  offsets[1024] = 0.0;
+  offsets[1025] = 0.0;
+  offsets.back() = -0.25;
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    cloud->emplace_back(static_cast<float>(i), 1.f, 0.f, static_cast<float>(i));
+  }
+  sensor_type::Lidar scan{1000000000, std::move(offsets), std::move(cloud)};
+  const std::array trajectory{
+    lio::PoseAtTime{0.5, Sophus::SE3d(Eigen::Quaterniond::Identity(), -Eigen::Vector3d::UnitX())},
+    lio::PoseAtTime{1.5, Sophus::SE3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d::UnitX())}};
+  lio::deskew(scan, Sophus::SE3d(), trajectory);
+  for (std::size_t i = 0; i < scan.time_offsets.size(); ++i) {
+    const auto & point = (*scan.raw_points)[i];
+    EXPECT_EQ(point.x, static_cast<float>(i + 2.0 * scan.time_offsets[i]));
+    EXPECT_EQ(point.intensity, static_cast<float>(i));
+  }
+}
+
+TEST(Deskew, AnchorsInitialVelocityAtTheScanStampForEarlierAndLaterPoints)
+{
+  constexpr double gravity = 9.80665;
+  const Eigen::Vector3d acceleration(2.0, 0.0, gravity);
+  const Eigen::Vector3d stationary = Eigen::Vector3d::Zero();
+  const std::array imu{
+    sensor_type::Imu{0.0, acceleration, stationary},
+    sensor_type::Imu{0.1, acceleration, stationary},
+    sensor_type::Imu{0.2, acceleration, stationary}};
+  sensor_type::Lidar scan{100000000, {-0.1, 0.1}, points()};
+  lio::deskew_initial(scan, imu, gravity, Eigen::Matrix4d::Identity(), {},
+    Eigen::Vector3d::UnitX());
+  EXPECT_NEAR((*scan.raw_points)[0].x, 1.91, 1e-6);
+  EXPECT_NEAR((*scan.raw_points)[1].x, 3.11, 1e-6);
+}
+
+TEST(Deskew, UsesTheHeaderAttitudeForTranslatingPointsDuringATurn)
+{
+  constexpr double gravity = 9.80665;
+  const Eigen::Vector3d force(0.0, 0.0, gravity);
+  const Eigen::Vector3d gyro = Eigen::Vector3d::UnitZ();
+  const std::array imu{
+    sensor_type::Imu{0.0, force, gyro}, sensor_type::Imu{0.1, force, gyro}};
+  sensor_type::Lidar scan{100000000, {-0.1, 0.0}, points()};
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  pose.topLeftCorner<3, 3>() = Eigen::AngleAxisd(0.5, gyro).toRotationMatrix();
+  lio::deskew_initial(scan, imu, gravity, pose, {}, Eigen::Vector3d::UnitX(), true);
+  EXPECT_NEAR((*scan.raw_points)[0].x, 2.0 * std::cos(0.1) - 0.1 * std::cos(0.5), 1e-6);
+  EXPECT_NEAR((*scan.raw_points)[0].y, -2.0 * std::sin(0.1) + 0.1 * std::sin(0.5), 1e-6);
+  EXPECT_FLOAT_EQ((*scan.raw_points)[1].x, 3.0f);
 }
 
 TEST_F(AinLioTest, ProcessesWithLastMapWhileWorkerBuildsAndPreservesStamp)
@@ -753,6 +683,235 @@ TEST(MapManagerTest, RefreshesHistoryMapWhenMovingPastLastKeyframe)
   }
 }
 
+TEST(MapManagerTest, RotationUsesCentroidsUntilTranslationStartsHistoryInAcquisitionOrder)
+{
+  MapManager map(1.0, 3, 1.0, 0.1, false, {}, {}, {}, true, 5, true, 64);
+  const std::array positions{0.0, 0.1, 0.2, 1.5};
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose.topLeftCorner<3, 3>() =
+      Eigen::AngleAxisd(0.3 * i, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    pose(0, 3) = positions[i];
+    const Eigen::Vector3f point = (pose.inverse() *
+      Eigen::Vector4d(0.2 + i * 0.1, 0.5, 0.5, 1.0)).head<3>().cast<float>();
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(point.x(), point.y(), point.z(), static_cast<float>(i));
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), 1u);
+    EXPECT_EQ(completed->uses_history, i == 3);
+    EXPECT_NEAR(completed->points->front().x, i == 3 ? 0.2 : 0.2 + 0.05 * i, 1e-6);
+  }
+}
+
+TEST(MapManagerTest, MatchedTranslationStartsHistoryAndFailedBuildsPreserveIt)
+{
+  std::binary_semaphore finished(0);
+  MapManager map(0.25, 2, 1.0, 0.1, false, {}, {}, [&] {finished.release();}, true, 0, true, 64);
+  auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.1f, 0.5f, 0.5f, 0.f);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  map.add_map_points(scan, pose, 1, true);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto initial = map.take_local_map();
+  ASSERT_TRUE(initial);
+  EXPECT_FALSE(initial->uses_history);
+  pose(0, 3) = 0.3;
+  map.add_map_points(scan, pose, 2, false, true);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto translated = map.take_local_map();
+  ASSERT_TRUE(translated);
+  EXPECT_TRUE(translated->uses_history);
+  pose(0, 3) = 2.0;
+  map.add_map_points(std::make_shared<const PointCloud>(), pose, 3);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  EXPECT_FALSE(map.take_local_map());
+  pose(0, 3) = 0.3;
+  pose.topLeftCorner<3, 3>() =
+    Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  map.add_map_points(scan, pose, 4);
+  ASSERT_TRUE(finished.try_acquire_for(2s));
+  const auto rotated = map.take_local_map();
+  ASSERT_TRUE(rotated);
+  EXPECT_TRUE(rotated->uses_history);
+}
+
+TEST(LioConfigTest, PositionalInitializationPreservesTheImuFields)
+{
+  constexpr AinLio::LioConfig config{
+    1., 1.e-4, 20, 0.25, 10, 4, 1., 0.15, 0.25, 20, 0, true, 9.80665, 1.};
+  EXPECT_DOUBLE_EQ(config.gravity, 9.80665);
+  EXPECT_DOUBLE_EQ(config.imu_calibration_time, 1.);
+  EXPECT_EQ(config.voxel_history_capacity, 0);
+  EXPECT_FALSE(config.compensate_imu_rotation);
+}
+
+TEST(MapManagerTest, FailedBuildKeepsCommittedSamplesAndDiscardsProvisionalOnes)
+{
+  const auto check = [](int window, int capacity) {
+      std::binary_semaphore finished(0);
+      const auto prepare = [attempt = 0](const PointCloudConstPtr &) mutable {
+          if (++attempt == 3) {
+            throw std::runtime_error("target preparation failed");
+          }
+          return std::unique_ptr<MapManager::Registration>{};
+        };
+      MapManager map(1.0, window, 0.0, 0.0, false, {}, prepare, [&] {finished.release();},
+        true, 0, true, capacity);
+      const auto observe = [&](double offset, int stamp) {
+          auto scan = std::make_shared<PointCloud>();
+          scan->emplace_back(0.1f, 0.f, 0.f, static_cast<float>(stamp));
+          Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+          pose(0, 3) = offset;
+          map.add_map_points(scan, pose, stamp, stamp == 1);
+          if (!finished.try_acquire_for(2s)) {
+            ADD_FAILURE() << "map notification missing";
+          }
+          return map.take_local_map();
+        };
+      ASSERT_TRUE(observe(0.0, 1));
+      ASSERT_TRUE(observe(1.0, 2));
+      EXPECT_FALSE(observe(2.0, 3));
+      const auto revisit = observe(0.3, 4);
+      ASSERT_TRUE(revisit);
+      ASSERT_EQ(revisit->points->size(), static_cast<std::size_t>(window));
+      EXPECT_FLOAT_EQ(revisit->points->front().x, 0.1f);
+      EXPECT_FLOAT_EQ(revisit->points->front().intensity, 1.f);
+      const auto retry = observe(2.3, 5);
+      ASSERT_TRUE(retry);
+      EXPECT_FLOAT_EQ(retry->points->back().x, 2.4f);
+      EXPECT_FLOAT_EQ(retry->points->back().intensity, 5.f);
+    };
+  check(1, 2);
+  check(2, 1);
+  check(1, 64);
+}
+
+TEST(MapManagerTest, TranslationDoesNotReviveEvictedPointsOutsideTheActiveWindow)
+{
+  MapManager map(1.0, 1, 1.0, 0.1, false, {}, {}, {}, true, 2, true, 1);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  const auto observe = [&](float x, int stamp) {
+      auto scan = std::make_shared<PointCloud>();
+      scan->emplace_back(x, 0.f, 0.f, 0.f);
+      map.add_map_points(scan, pose, stamp, stamp == 1);
+      return wait_for_map(map);
+    };
+  ASSERT_TRUE(observe(0.1f, 1));
+  pose.topLeftCorner<3, 3>() = Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  ASSERT_TRUE(observe(1.1f, 2));
+  pose(0, 3) = 2.0;
+  const auto moved = observe(-1.6f, 3);
+  ASSERT_TRUE(moved);
+  ASSERT_EQ(moved->points->size(), 1u);
+  EXPECT_FLOAT_EQ(moved->points->front().x, 0.4f);
+}
+
+TEST(MapManagerTest, VoxelHistoryReusesTheFirstPointOnlyWhenTheVoxelIsVisible)
+{
+  MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 0, true, 64);
+  const std::array offsets{0.0, 0.3, 3.0, 4.0, 0.5};
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.1f, 0.5f, 0.5f, static_cast<float>(i));
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose(0, 3) = offsets[i];
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_TRUE(completed->index);
+    const auto & points = *completed->index->getInputCloud();
+    ASSERT_EQ(points.size(), i < 2 ? 1u : 2u);
+    EXPECT_FLOAT_EQ(points.front().x, i == 3 ? 3.1f : 0.1f);
+    EXPECT_FLOAT_EQ(points.front().intensity, i == 3 ? 2.f : 0.f);
+  }
+}
+
+TEST(MapManagerTest, VoxelHistoryEvictsTheOldestSampleAtCapacity)
+{
+  MapManager map(1.0, 1, 0.0, 0.0, false, {}, {}, {}, false, 0, true, 2);
+  const auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.1f, 0.5f, 0.5f, 0.f);
+  const std::array offsets{0.0, 1.0, 2.0, 1.2, 0.3};
+  const std::array expected{0.1f, 1.1f, 2.1f, 1.1f, 0.4f};
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+    pose(0, 3) = offsets[i];
+    map.add_map_points(scan, pose, i + 1, i == 0);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), 1u);
+    EXPECT_FLOAT_EQ(completed->points->front().x, expected[i]);
+  }
+}
+
+TEST(MapManagerTest, GrowingHistoryPreservesSamplesAndEvictsInInsertionOrder)
+{
+  for (const int capacity : {5, 64}) {
+    MapManager map(1.0, 1, 0.0, 0.0, false, {}, {}, {}, false, 0, true, capacity);
+    auto scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.125f, 0.25f, 0.5f, 7.f);
+    const auto observe = [&](int cell, float offset, int stamp) {
+      Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+      pose(0, 3) = cell + offset;
+      map.add_map_points(scan, pose, stamp, stamp == 1);
+      return wait_for_map(map);
+    };
+    for (int cell = 0; cell <= capacity; ++cell) {
+      ASSERT_TRUE(observe(cell, 0.f, cell + 1));
+    }
+    scan = std::make_shared<PointCloud>();
+    scan->emplace_back(0.125f, 0.25f, 0.5f, 9.f);
+    for (int cell = 1; cell < capacity; ++cell) {
+      const auto result = observe(cell, 0.25f, capacity + 1 + cell);
+      ASSERT_TRUE(result);
+      ASSERT_EQ(result->points->size(), 1u);
+      EXPECT_FLOAT_EQ(result->points->front().x, cell + 0.125f);
+      EXPECT_FLOAT_EQ(result->points->front().intensity, 7.f);
+    }
+    const auto evicted = observe(0, 0.25f, 2 * capacity + 1);
+    ASSERT_TRUE(evicted);
+    ASSERT_EQ(evicted->points->size(), 1u);
+    EXPECT_FLOAT_EQ(evicted->points->front().x, 0.375f);
+    EXPECT_FLOAT_EQ(evicted->points->front().intensity, 9.f);
+  }
+}
+
+TEST(MapManagerTest, ActiveSamplesSurviveHistoryEvictionAndKeepTheirIntensity)
+{
+  MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 0, true, 9);
+  auto scan = std::make_shared<PointCloud>();
+  for (int i = 0; i < 12; ++i) {
+    scan->emplace_back(i + 0.1f, 0.5f, 0.5f, i + 1.f);
+  }
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  map.add_map_points(scan, pose, 1, true);
+  ASSERT_TRUE(wait_for_map(map));
+
+  auto next = std::make_shared<PointCloud>();
+  next->emplace_back(0.1f, 0.5f, 0.5f, 30.f);
+  for (int i = 2; i <= 3; ++i) {
+    pose(0, 3) = i * 0.1;
+    map.add_map_points(next, pose, i);
+    const auto completed = wait_for_map(map);
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(completed->points->size(), i == 2 ? 12u : 1u);
+    EXPECT_FLOAT_EQ(completed->points->front().x, 0.1f);
+    EXPECT_FLOAT_EQ(completed->points->front().intensity, 1.f);
+  }
+}
+
+TEST(MapManagerTest, VoxelHistoryRejectsNegativeCapacityAndRebuiltMaps)
+{
+  EXPECT_THROW(
+    MapManager(1.0, 2, 0.0, 0.0, false, {}, {}, {}, false, 0, true, -1),
+    std::invalid_argument);
+  EXPECT_THROW(
+    MapManager(1.0, 2, 0.0, 0.0, false, {}, {}, {}, false, 0, false, 1),
+    std::invalid_argument);
+}
+
 TEST(MapManagerTest, IncrementalMapMatchesRebuiltCentroids)
 {
   MapManager map(1.0, 2, 0.0, 0.0, false, {}, {}, {}, true, 4, true);
@@ -782,17 +941,32 @@ TEST(MapManagerTest, IncrementalMapMatchesRebuiltCentroids)
       EXPECT_TRUE(actual.getVector3fMap().isApprox(reference.getVector3fMap(), 1e-6f));
       EXPECT_FLOAT_EQ(actual.intensity, reference.intensity);
     }
-    std::vector<int> indices;
-    std::vector<float> distances;
+    lio::PointToPlaneIndex::Search search(*completed->index);
     const auto & query = expected->points->back();
-    ASSERT_EQ(completed->index->nearestKSearch(query, 1, indices, distances), 1);
-    EXPECT_NEAR(distances.front(), 0.f, 1e-10f);
+    ASSERT_EQ(search.nearest_five(query), std::min<std::size_t>(5, expected->points->size()));
+    EXPECT_NEAR(search.distances.front(), 0.f, 1e-10f);
     if (i == 0) {
       original = completed->points;
     }
   }
   EXPECT_EQ(original->size(), 3u);
   EXPECT_FLOAT_EQ(original->front().x, -0.05f);
+}
+
+TEST(MapManagerTest, RebuiltMapMarksNonFinitePointsWhenTheGridExceedsTheIndexRange)
+{
+  auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.f, 0.f, 0.f, 1.f);
+  scan->emplace_back(65536.f, 65536.f, 1.f, 2.f);
+  scan->emplace_back(std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f, 3.f);
+  scan->is_dense = false;
+  MapManager map(1., 2, 0.5, 0.1, false);
+  map.add_map_points(scan, Eigen::Matrix4d::Identity(), 1, true);
+  const auto result = wait_for_map(map);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(result->points->size(), scan->size());
+  EXPECT_FALSE(result->points->is_dense);
+  EXPECT_TRUE(std::isnan(result->points->back().x));
 }
 
 TEST(MapManagerTest, IncrementalMapExpiresNonFiniteIntensitiesAcrossWideVoxels)
@@ -939,6 +1113,7 @@ TEST(MapManagerTest, FailedBuildKeepsPreviousKeyframe)
   for (const bool incremental : {false, true}) {
     SCOPED_TRACE(incremental);
     int preparations = 0;
+    std::binary_semaphore finished(0);
     MapManager map(
       0.25, 2, 0.5, 0.1, false, {}, [&preparations](const PointCloudConstPtr & target) {
         if (++preparations == 2) {
@@ -947,23 +1122,32 @@ TEST(MapManagerTest, FailedBuildKeepsPreviousKeyframe)
         auto registration = std::make_unique<MapManager::Registration>();
         registration->setInputTarget(target);
         return registration;
-      }, {}, false, 0, incremental);
+      }, [&finished] {finished.release();}, false, 0, incremental);
     const PointCloudConstPtr scan(points());
     auto pose = Eigen::Matrix4d(Eigen::Matrix4d::Identity());
     map.add_map_points(scan, pose, 1, true);
-    const auto first = wait_for_map(map);
-    ASSERT_TRUE(first);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    ASSERT_TRUE(map.take_local_map());
+    map.add_map_points(scan, pose, 2);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
     pose(0, 3) = 10.0;
-    map.add_map_points(std::make_shared<const PointCloud>(), pose, 2);
-    EXPECT_FALSE(wait_for_map(map));
+    map.add_map_points(std::make_shared<const PointCloud>(), pose, 3);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
     pose(0, 3) = 20.0;
-    map.add_map_points(scan, pose, 3);
-    EXPECT_FALSE(wait_for_map(map));
-    pose(0, 3) = 30.0;
     map.add_map_points(scan, pose, 4);
-    const auto latest = wait_for_map(map);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    EXPECT_FALSE(map.update_pending());
+    EXPECT_FALSE(map.take_local_map());
+    pose(0, 3) = 30.0;
+    map.add_map_points(scan, pose, 5);
+    ASSERT_TRUE(finished.try_acquire_for(2s));
+    const auto latest = map.take_local_map();
     ASSERT_TRUE(latest);
-    EXPECT_EQ(latest->stamp_ns, 4);
+    EXPECT_EQ(latest->stamp_ns, 5);
     ASSERT_TRUE(latest->registration);
     EXPECT_EQ(latest->registration->getInputTarget(), latest->points);
     ASSERT_EQ(latest->keyframe_count, 2u);
@@ -1026,6 +1210,23 @@ TEST(FixedLagEstimator, CanRestartWithNonzeroVelocity)
   EXPECT_NEAR(estimator.prepare_scan(scan, imu)(0, 3), 0.2, 1e-12);
 }
 
+TEST(FixedLagEstimator, AStationaryImuTiltingAboutItsOriginDoesNotTranslate)
+{
+  constexpr double gravity = 9.80665;
+  const gtsam::Vector3 up(0., 0., gravity);
+  const gtsam::Vector3 rate(1., 0., 0.);
+  const gtsam::imuBias::ConstantBias bias({.02, -.03, .04}, {.01, .02, -.01});
+  lio::FixedLagEstimator estimator(gravity, AinLio::SmootherType::FixedLag, 5.0, true);
+  estimator.initialize(0., Eigen::Matrix4d::Identity(), bias);
+  const auto turn = gtsam::Rot3::Expmap(.01 * rate);
+  const std::array imu{
+    sensor_type::Imu{0., up + bias.accelerometer(), rate + bias.gyroscope()},
+    sensor_type::Imu{.01, turn.unrotate(up) + bias.accelerometer(), rate + bias.gyroscope()}};
+  sensor_type::Lidar scan{10000000, {}, points()};
+  const auto predicted = estimator.prepare_scan(scan, imu);
+  EXPECT_LT(predicted.topRightCorner(3, 1).norm(), 1e-12);
+}
+
 namespace
 {
 
@@ -1068,6 +1269,148 @@ std::array<sensor_type::Imu, 4> imu_samples(double start, double dt)
 }
 
 }  // namespace
+
+TEST(PointToPlane, PreservesPclNeighborOrderAndResidualsAcrossThreads)
+{
+  const auto map = plane_cloud({0, 1, 2});
+  pcl::KdTreeFLANN<PointType> reference;
+  reference.setInputCloud(map);
+  lio::PointToPlaneIndex index(map);
+  lio::PointToPlaneIndex::Search search(index);
+  pcl::Indices ids;
+  std::vector<float> distances;
+  for (const auto & query : *map) {
+    ASSERT_EQ(reference.nearestKSearch(query, 5, ids, distances), 5);
+    ASSERT_EQ(search.nearest_five(query), 5u);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(search.indices[i], static_cast<std::size_t>(ids[i]));
+      EXPECT_EQ(search.distances[i], distances[i]);
+    }
+  }
+
+  for (bool balance : {false, true}) {
+    const auto expected = lio::match_point_to_plane(*map, reference, {}, 1., 0.03, 1, balance);
+    const auto actual = lio::match_point_to_plane(*map, index, {}, 1., 0.03, 4, balance);
+    ASSERT_FALSE(expected.residuals.empty());
+    ASSERT_EQ(actual.residuals.size(), expected.residuals.size());
+    for (std::size_t i = 0; i < actual.residuals.size(); ++i) {
+      const auto & a = actual.residuals[i];
+      const auto & b = expected.residuals[i];
+      EXPECT_EQ(a.point, b.point);
+      EXPECT_EQ(a.center, b.center);
+      EXPECT_EQ(a.normal, b.normal);
+      EXPECT_EQ(a.weight, b.weight);
+    }
+    EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+    EXPECT_EQ(actual.directions, expected.directions);
+  }
+}
+
+TEST(PointToPlane, ReassociationPreservesOrderedPlanesWhenNeighborsChange)
+{
+  const auto map = plane_cloud({0, 1, 2});
+  const lio::PointToPlaneIndex index(map);
+  const auto check = [&](bool balance) {
+      lio::PointToPlaneIndex::Scan scan(*map, index);
+      for (const auto offset : {0.002, 0.003, 0.08, 0.16, 0.0, 0.32, 0.12, 0.099}) {
+        SCOPED_TRACE(offset);
+        const gtsam::Pose3 pose(gtsam::Rot3(), gtsam::Point3(offset, 0.3 * offset, -offset));
+        const auto expected = lio::match_point_to_plane(*map, index, pose, 1., 0.03, 1, balance);
+        const auto actual = scan.match(pose, 1., 0.03, 4, balance);
+        ASSERT_EQ(actual.residuals.size(), expected.residuals.size());
+        for (std::size_t i = 0; i < actual.residuals.size(); ++i) {
+          const auto & a = actual.residuals[i];
+          const auto & b = expected.residuals[i];
+          EXPECT_EQ(a.point, b.point);
+          EXPECT_EQ(a.center, b.center);
+          EXPECT_EQ(a.normal, b.normal);
+          EXPECT_EQ(a.weight, b.weight);
+        }
+        EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+        EXPECT_EQ(actual.directions, expected.directions);
+      }
+    };
+  check(false);
+  check(true);
+}
+
+TEST(PointToPlane, ReassociationChecksTheLastTreeQueryAtTheFifthNeighborBoundary)
+{
+  auto map = std::make_shared<PointCloud>();
+  for (const float x : {0.04f, 0.08f, 0.12f, 0.16f}) {
+    map->emplace_back(x, 0.f, 0.f, 1.f);
+  }
+  PointCloud source;
+  source.resize(20, PointType(0.f, 0.f, 0.f, 1.f));
+  for (const auto & extra : {PointType(-0.214f, 0.312f, 0.f, 1.f),
+    PointType(0.41f, 0.f, 0.f, 1.f), PointType(-0.42f, 0.f, 0.f, 1.f)})
+  {
+    map->push_back(extra);
+    const lio::PointToPlaneIndex index(map);
+    lio::PointToPlaneIndex::Scan scan(source, index);
+    for (const auto x : {-0.02, -0.01, 0., 0.02, 0.1, -0.02}) {
+      SCOPED_TRACE(x);
+      const gtsam::Pose3 pose(gtsam::Rot3(), gtsam::Point3(x, 0., 0.));
+      const auto expected = lio::match_point_to_plane(source, index, pose, 1., 0.03, 1);
+      const auto actual = scan.match(pose, 1., 0.03, 2, false);
+      EXPECT_EQ(actual.residuals.size(), expected.residuals.size());
+      EXPECT_EQ(actual.eigenvalues, expected.eigenvalues);
+      if (x == -0.02) {
+        EXPECT_EQ(actual.residuals.size(), source.size());
+      }
+      if (x == 0.02 && map->size() >= 6) {
+        EXPECT_TRUE(actual.residuals.empty());
+      }
+    }
+  }
+}
+
+TEST(PointToPlane, ReassociationUsesTheTreeOrderForAnExactTieAtTheFifthPoint)
+{
+  auto map = std::make_shared<PointCloud>();
+  for (const float x : {0.04f, 0.08f, 0.12f, 0.16f}) {
+    map->emplace_back(x, 0.f, 0.f, 1.f);
+  }
+  map->emplace_back(0.25f, 0.25f, 0.f, 1.f);
+  map->emplace_back(0.25f, -0.25f, 0.f, 1.f);
+  const lio::PointToPlaneIndex index(map);
+  PointCloud source;
+  source.resize(20, PointType(0.f, 0.f, 0.f, 1.f));
+  lio::PointToPlaneIndex::Scan scan(source, index);
+  const gtsam::Pose3 offset(gtsam::Rot3(), gtsam::Point3(0., -0.01, 0.));
+  const auto previous = scan.match(offset, 1., 0.03, 1, false);
+  const auto expected = lio::match_point_to_plane(source, index, {}, 1., 0.03, 1);
+  const auto actual = scan.match({}, 1., 0.03, 2, false);
+  ASSERT_EQ(previous.residuals.size(), source.size());
+  ASSERT_EQ(expected.residuals.size(), source.size());
+  ASSERT_EQ(actual.residuals.size(), source.size());
+  EXPECT_NE(previous.residuals.front().center.y(), expected.residuals.front().center.y());
+  EXPECT_EQ(actual.residuals.front().center, expected.residuals.front().center);
+}
+
+TEST(PointToPlane, ReassociationRequiresFullRankAndStrictlyLowerCost)
+{
+  lio::PointToPlaneObservation observation{};
+  observation.reference = gtsam::Pose3();
+  observation.directions = gtsam::Matrix66::Identity();
+  for (int axis = 0; axis < 3; ++axis) {
+    const gtsam::Vector3 normal = gtsam::Vector3::Unit(axis);
+    const gtsam::Point3 point = gtsam::Vector3::Unit((axis + 1) % 3);
+    observation.residuals.push_back({point, point, normal, 1.0});
+    observation.residuals.push_back({-point, -point, normal, 1.0});
+  }
+  EXPECT_FALSE(observation.reassociation_pose());
+  const gtsam::Vector3 shift(0.01, -0.02, 0.03);
+  for (auto & residual : observation.residuals) {
+    residual.center += shift;
+  }
+  const auto pose = observation.reassociation_pose();
+  ASSERT_TRUE(pose);
+  EXPECT_TRUE(pose->translation().isApprox(shift));
+  EXPECT_TRUE(pose->rotation().equals(gtsam::Rot3(), 1e-12));
+  observation.directions.conservativeResize(6, 5);
+  EXPECT_FALSE(observation.reassociation_pose());
+}
 
 TEST(PointToPlane, DetectsObservableDirectionsInPlaneHallwayAndCorner)
 {
@@ -1132,6 +1475,35 @@ TEST(PointToPlane, DetectsObservableDirectionsInPlaneHallwayAndCorner)
     -raw_jacobian.transpose() * raw, 1e-7));
 }
 
+TEST(PointToPlane, RetainsLongitudinalMotionSupportedByAnOffCenterEndWall)
+{
+  const auto map = plane_cloud({1, 2});
+  const gtsam::Pose3 prediction(gtsam::Rot3::Yaw(0.4), {0.05, 0.0, 0.0});
+  const gtsam::Pose3 truth(prediction.rotation(), gtsam::Point3::Zero());
+  const auto observe = [&] {
+      PointCloud scan;
+      pcl::transformPointCloud(*map, scan, truth.inverse().matrix());
+      return match_planes(scan, map, prediction);
+    };
+  const gtsam::Vector6 correction = prediction.localCoordinates(truth);
+  const auto hallway = observe();
+  ASSERT_EQ(hallway.rank(), 5);
+  EXPECT_LT((hallway.directions.transpose() * correction).norm(), 1e-8);
+
+  for (int i = -1; i <= 1; ++i) {
+    for (int j = -1; j <= 1; ++j) {
+      map->emplace_back(4.0f, 1.0f + 0.16f * i, 0.16f * j, 1.0f);
+    }
+  }
+  const auto corner = observe();
+  ASSERT_EQ(corner.rank(), 6) << corner.translation_information_ratios.transpose();
+  const lio::PointToPlaneFactor factor(X(1), corner);
+  gtsam::Matrix jacobian;
+  const auto error = factor.evaluateError(prediction, jacobian);
+  EXPECT_GT(error.norm(), 1.0);
+  EXPECT_LT((error + jacobian * correction).norm(), 1e-4);
+}
+
 TEST(PointToPlane, BalancesRepeatedCorrespondencesToSharedMapPoints)
 {
   const auto corner = plane_cloud({0, 1, 2});
@@ -1182,6 +1554,58 @@ TEST(PointToPlane, TracksHeadingOnlyWhenBothParallelWallsAreObserved)
   }
   tracker.update(2.8, gtsam::Rot3(), walls);
   EXPECT_FALSE(walls.wall_heading);
+}
+
+TEST(PointToPlane, WallHeadingSeparatesMapYawErrorFromLateralMotion)
+{
+  for (const double shift : {0.0, 0.04}) {
+    lio::PointToPlaneObservation observation{};
+    observation.directions = gtsam::Matrix66::Identity();
+    observation.wall_heading = lio::WallHeadingObservation{
+      gtsam::Vector3::UnitX(), gtsam::Vector3::UnitY()};
+    for (double y : {-2.0, 2.0}) {
+      for (int i = 0; i < 50; ++i) {
+        const double x = 1.0 + 0.2 * i;
+        const gtsam::Point3 point(x, y, 0.0);
+        const gtsam::Point3 center(x, y + shift + 0.01 * x, 0.0);
+        observation.residuals.push_back({point, center, gtsam::Vector3::UnitY(), 20.0});
+      }
+    }
+    const lio::PointToPlaneFactor factor(X(1), observation);
+    gtsam::Matrix jacobian;
+    const auto error = factor.evaluateError(gtsam::Pose3(), jacobian);
+    const auto lateral = jacobian.col(4);
+    ASSERT_GT(lateral.squaredNorm(), 0.0);
+    EXPECT_NEAR(-lateral.dot(error) / lateral.squaredNorm(), shift, 1e-10);
+    double sum = 0.0;
+    double squared_sum = 0.0;
+    for (const auto & residual : observation.residuals) {
+      sum += residual.point.x();
+      squared_sum += residual.point.x() * residual.point.x();
+    }
+    const double information = 400.0 * (observation.residuals.size() - sum * sum / squared_sum);
+    EXPECT_NEAR(lateral.squaredNorm(), information, 1e-8);
+  }
+}
+
+TEST(PointToPlane, WallHeadingDoesNotConstrainLateralMotionAtASingleLeverArm)
+{
+  lio::PointToPlaneObservation observation{};
+  observation.directions = gtsam::Matrix66::Identity();
+  observation.wall_heading = lio::WallHeadingObservation{
+    gtsam::Vector3::UnitX(), gtsam::Vector3::UnitY()};
+  for (const double y : {-2.0, 2.0}) {
+    const gtsam::Point3 point(4.0, y, 0.0);
+    observation.residuals.push_back({point, point, gtsam::Vector3::UnitY(), 1.0});
+  }
+  const gtsam::Point3 front(8.0, 0.0, 0.0);
+  observation.residuals.push_back({front, front, gtsam::Vector3::UnitX(), 1.0});
+  const lio::PointToPlaneFactor factor(X(1), observation);
+  gtsam::Matrix jacobian;
+  factor.evaluateError(gtsam::Pose3(), jacobian);
+  EXPECT_NEAR(jacobian.col(4).norm(), 0.0, 1e-12);
+  EXPECT_NEAR(jacobian.col(3).norm(), 1.0, 1e-12);
+  EXPECT_GT(jacobian.col(2).norm(), 0.0);
 }
 
 TEST(PointToPlane, ReplacesMapYawWithWallHeading)
@@ -1534,7 +1958,7 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     }
     for (int i = 3; i <= 13; ++i) {
       feed(i, distant);
-      result = lio.process();
+      result = process_queued_scan(lio);
       if (i <= 12) {
         ASSERT_TRUE(result) << i;
         EXPECT_TRUE(result->imu_only);
@@ -1559,8 +1983,14 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     EXPECT_TRUE(result->covariance->allFinite());
     ASSERT_TRUE(gate.wait_until_entered(2));
     feed(17, *hallway);
-    result = lio.process();
+    bool consumed = true;
+    EXPECT_FALSE(lio.process(&consumed));
+    EXPECT_FALSE(consumed);
+    gate.release_through(std::numeric_limits<std::size_t>::max());
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
+    EXPECT_EQ(result->stamp_ns, 101700000001);
+    EXPECT_EQ(result->map_stamp_ns, 101600000001);
     EXPECT_FALSE(result->imu_only);
     ASSERT_TRUE(result->covariance);
     const double along_hallway_variance = (*result->covariance)(0, 0);
@@ -1568,15 +1998,87 @@ TEST_F(AinLioTest, DirectionalUpdatesAndGapRecoveryUseTheCompletedMap)
     feed(18, *hallway, {1, 2, 3, 4});
     EXPECT_FALSE(lio.process());
     feed(19, *hallway);
-    result = lio.process();
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
     EXPECT_FALSE(result->imu_only);
     ASSERT_TRUE(result->covariance);
     EXPECT_GT((*result->covariance)(0, 0), along_hallway_variance);
     feed(20, *hallway);
-    result = lio.process();
+    result = process_queued_scan(lio);
     ASSERT_TRUE(result);
     EXPECT_FALSE(result->imu_only);
+  }
+}
+
+TEST_F(AinLioTest, ReassociatingHistoricalPlanesReducesMotionErrorAtAStep)
+{
+  const auto corner = plane_cloud({0, 1, 2});
+  PointCloud stepped = *corner;
+  for (auto & point : stepped) {
+    if (point.x == 3.0f && point.y > 0.0f) {
+      point.x += 0.25f;
+    }
+  }
+  double initial_error = 0.0;
+  for (const int capacity : {0, 4096}) {
+    SCOPED_TRACE(capacity);
+    auto cfg = config();
+    cfg.smoother_type = SmootherType::FixedLag;
+    cfg.max_submap_size = 1;
+    cfg.translation_threshold = 0.0;
+    cfg.voxel_map_resolution = 0.02;
+    cfg.use_incremental_voxel_map = true;
+    cfg.voxel_history_capacity = capacity;
+    BuildGate gate;
+    std::binary_semaphore completed(0);
+    std::atomic_bool building{false};
+    AinLio lio(cfg, true, false, [&] {
+      gate.block();
+      building = true;
+    }, [&] {
+      if (building.exchange(false)) {
+        completed.release();
+      }
+    });
+    ReleaseGate release{gate};
+    lio.set_scan_voxel_size(0.02);
+    lio.set_crop_area(Eigen::Vector4f(-1, -1, -1, 1), Eigen::Vector4f(1, 1, 1, 1));
+    int sample = -3;
+    const auto feed = [&](int i, float x) {
+        auto scan = std::make_unique<PointCloud>(stepped);
+        for (auto & point : *scan) {
+          point.x -= x;
+        }
+        for (; sample <= 10 * i + 6; ++sample) {
+          lio.insert_imu({100.0 + sample * 0.01,
+            {0.0, 0.0, gravity}, Eigen::Vector3d::Zero()});
+        }
+        lio.insert_points({100000000001 + 100000000LL * i, {}, std::move(scan)});
+        return lio.process();
+      };
+    EXPECT_FALSE(feed(0, 0.f));
+    EXPECT_FALSE(feed(1, 0.f));
+    ASSERT_TRUE(gate.wait_until_entered(1));
+    gate.release_through(1);
+    ASSERT_TRUE(completed.try_acquire_for(2s));
+    const auto first = feed(2, 0.04f);
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(first->imu_only);
+    ASSERT_TRUE(gate.wait_until_entered(2));
+    gate.release_through(2);
+    ASSERT_TRUE(completed.try_acquire_for(2s));
+    const auto next = feed(7, 0.27f);
+    ASSERT_TRUE(next);
+    ASSERT_FALSE(next->imu_only);
+    EXPECT_EQ(next->map_stamp_ns, 100200000001);
+    const double travel = next->pose(0, 3) - first->pose(0, 3);
+    const double error = std::abs(travel - 0.23);
+    if (capacity == 0) {
+      initial_error = error;
+    } else {
+      EXPECT_LT(error, initial_error);
+      EXPECT_LT(error, cfg.voxel_map_resolution);
+    }
   }
 }
 
@@ -1657,10 +2159,11 @@ TEST_F(AinLioTest, AdoptsPreviousTargetOnlyWhenFallbackMatches)
   EXPECT_FALSE(recovered->imu_only);
   EXPECT_EQ(recovered->map_stamp_ns, stamp(2));
   ASSERT_TRUE(gate.wait_until_entered(4));
+  ASSERT_TRUE(complete(4));
   const auto continued = feed(7, far_corner);
   ASSERT_TRUE(continued);
   EXPECT_FALSE(continued->imu_only);
-  EXPECT_EQ(continued->map_stamp_ns, stamp(2));
+  EXPECT_EQ(continued->map_stamp_ns, stamp(6));
 }
 
 TEST_F(AinLioTest, TracksPastTheInitialMapInATranslationalNullspace)
@@ -1719,19 +2222,11 @@ TEST_F(AinLioTest, TracksPastTheInitialMapInATranslationalNullspace)
     std::optional<AinLio::Result> result;
     for (int scan = 2; scan <= 75; ++scan) {
       feed(scan, hallway);
-      result = lio.process();
-      if (scan == 2) {
-        const auto deadline = MapManager::Clock::now() + 2s;
-        while (!result && MapManager::Clock::now() < deadline) {
-          std::this_thread::sleep_for(1ms);
-          result = lio.process();
-        }
-      }
+      result = process_queued_scan(lio);
       ASSERT_TRUE(result) << scan;
       EXPECT_FALSE(result->imu_only) << scan;
       ASSERT_TRUE(result->covariance);
       EXPECT_TRUE(result->covariance->allFinite()) << scan;
-      std::this_thread::sleep_for(4ms);
     }
     EXPECT_GT(result->map_stamp_ns, 105000000000);
     EXPECT_NEAR(result->pose(0, 3), 13.5 + 0.5 * acceleration_bias * 6.25 * 6.25, 0.05);

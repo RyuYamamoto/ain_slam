@@ -12,9 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -48,74 +52,65 @@ std::size_t history_capacity(int active, int history)
 class MapManager::IncrementalVoxelMap
 {
 public:
-  explicit IncrementalVoxelMap(float resolution)
-  : inverse_resolution_(1.f / resolution)
+  IncrementalVoxelMap(float resolution, int history_capacity)
+  : inverse_resolution_(1.f / resolution), history_capacity_(history_capacity)
   {
+    if (history_capacity < 0) {
+      throw std::invalid_argument("voxel_history_capacity must be non-negative");
+    }
     if (!(inverse_resolution_ > 0.f) || !std::isfinite(inverse_resolution_)) {
       throw std::invalid_argument("voxel_map_resolution must be positive and finite");
     }
   }
 
-  void clear()
+  void commit(const PointCloudConstPtr & points)
   {
-    ordered_.clear();
-    voxels_.clear();
-    frames_.clear();
+    committed_ = points;
+    undo_.clear();
   }
 
-  PointCloudPtr update(std::vector<PointCloudConstPtr> frames)
+  void rollback()
   {
-    for (const auto & frame : frames_) {
-      if (std::ranges::find(frames, frame) != frames.end()) {
-        continue;
-      }
-      for (const auto & point : *frame) {
-        if (!pcl::isFinite(point)) {
-          continue;
-        }
-        auto & voxel = voxels_.at(key(point));
-        if (--voxel.count == 0) {
-          voxel = Voxel{};
-        } else {
-          voxel.accumulate(point, -1);
-        }
+    centroids_.clear();
+    samples_.clear();
+    frames_.clear();
+    if (!committed_) {
+      history_.clear();
+      return;
+    }
+    for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) {
+      auto & bucket = *it->bucket;
+      if (it->overwritten) {
+        bucket.next = it->index;
+        bucket.storage[it->index] = *it->overwritten;
+      } else {
+        --bucket.count;
       }
     }
-    const auto previous_size = ordered_.size();
-    for (const auto & frame : frames) {
-      if (std::ranges::find(frames_, frame) == frames_.end()) {
-        for (const auto & point : *frame) {
-          if (pcl::isFinite(point)) {
-            const auto [entry, inserted] = voxels_.try_emplace(key(point));
-            if (inserted) {
-              ordered_.push_back(&*entry);
-            }
-            ++entry->second.count;
-            entry->second.accumulate(point, 1);
+    undo_.clear();
+  }
+
+  bool history_enabled() const {return history_capacity_ != 0;}
+
+  PointCloudPtr update(
+    std::vector<Frame> frames, bool use_history, const std::deque<Keyframe> & retained)
+  {
+    if (use_history) {
+      if (samples_.voxels.empty()) {
+        centroids_.clear();
+        frames_.clear();
+        if (committed_) {
+          // Active samples may already have been evicted from the bounded history.
+          for (const auto & point : *committed_) {
+            const Observation sample{point.x, point.y, point.z, point.intensity};
+            const auto entry = samples_.voxels.emplace(key(sample), Sample{sample, 0}).first;
+            samples_.ordered.push_back(&*entry);
           }
         }
       }
+      return update(std::move(frames), samples_, retained);
     }
-    frames_ = std::move(frames);
-
-    const auto middle = ordered_.begin() + previous_size;
-    const auto by_key = [](auto left, auto right) {return left->first < right->first;};
-    std::sort(middle, ordered_.end(), by_key);
-    std::inplace_merge(ordered_.begin(), middle, ordered_.end(), by_key);
-    std::erase_if(ordered_, [this](auto entry) {
-      if (entry->second.count > 0) {
-        return false;
-      }
-      voxels_.erase(voxels_.find(entry->first));
-      return true;
-    });
-
-    auto cloud = std::make_shared<PointCloud>();
-    cloud->reserve(ordered_.size());
-    for (const auto * voxel : ordered_) {
-      cloud->push_back(voxel->second.centroid());
-    }
-    return cloud;
+    return update(std::move(frames), centroids_, retained);
   }
 
 private:
@@ -128,9 +123,9 @@ private:
     int positive_infinite_intensities{};
     int negative_infinite_intensities{};
 
-    void accumulate(const PointType & point, int sign)
+    void accumulate(const Observation & point, int sign)
     {
-      sum.head<3>() += sign * point.getVector3fMap().cast<double>();
+      sum.head<3>() += sign * Eigen::Vector3d(point.x, point.y, point.z);
       if (std::isfinite(point.intensity)) {
         sum.w() += sign * static_cast<double>(point.intensity);
       } else if (std::isnan(point.intensity)) {
@@ -156,9 +151,185 @@ private:
       return PointType(center.x(), center.y(), center.z(), intensity);
     }
   };
-  using Voxels = std::unordered_map<VoxelKey, Voxel, boost::hash<VoxelKey>>;
 
-  VoxelKey key(const PointType & point) const
+  struct Sample
+  {
+    Observation point;
+    std::size_t count{};
+  };
+
+  template<class Cell>
+  struct Grid
+  {
+    using Voxels = std::unordered_map<VoxelKey, Cell, boost::hash<VoxelKey>>;
+    Voxels voxels;
+    std::vector<const typename Voxels::value_type *> ordered;
+
+    void clear()
+    {
+      ordered.clear();
+      voxels.clear();
+    }
+  };
+
+  template<class Cell>
+  PointCloudPtr update(
+    std::vector<Frame> frames, Grid<Cell> & grid,
+    const std::deque<Keyframe> & retained)
+  {
+    constexpr bool keep_first = std::is_same_v<Cell, Sample>;
+    auto & [voxels, ordered] = grid;
+    for (const auto & frame : frames_) {
+      if (std::ranges::find(frames, frame) != frames.end()) {
+        continue;
+      }
+      for (const auto & point : *frame) {
+        if (!pcl::isFinite(point)) {
+          continue;
+        }
+        auto & voxel = voxels.at(key(point));
+        --voxel.count;
+        if constexpr (!keep_first) {
+          if (voxel.count == 0) {
+            voxel = Voxel{};
+          } else {
+            voxel.accumulate(point, -1);
+          }
+        }
+      }
+    }
+    const auto previous_size = ordered.size();
+    const auto insert = [&](const Frame & frame) {
+        for (const auto & point : *frame) {
+          if (pcl::isFinite(point)) {
+            const auto [entry, inserted] = voxels.try_emplace(key(point));
+            if (inserted) {
+              ordered.push_back(&*entry);
+              if constexpr (keep_first) {
+                entry->second.point = first_observation(entry->first, point);
+              }
+            }
+            ++entry->second.count;
+            if constexpr (!keep_first) {
+              entry->second.accumulate(point, 1);
+            }
+          }
+        }
+      };
+    if constexpr (keep_first) {
+      if (!committed_) {
+        // Seed in acquisition order, keeping only active voxels outside the bounded history.
+        for (const auto & keyframe : retained) {
+          const auto & frame = keyframe.points_in_map;
+          if (std::ranges::find(frames, frame) != frames.end()) {
+            insert(frame);
+            frames_.push_back(frame);
+          } else {
+            for (const auto & point : *frame) {
+              if (pcl::isFinite(point)) {
+                first_observation(key(point), point);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const auto & frame : frames) {
+      if (std::ranges::find(frames_, frame) == frames_.end()) {
+        insert(frame);
+      }
+    }
+    frames_ = std::move(frames);
+
+    const auto middle = ordered.begin() + previous_size;
+    const auto by_key = [](auto left, auto right) {return left->first < right->first;};
+    std::sort(middle, ordered.end(), by_key);
+    std::inplace_merge(ordered.begin(), middle, ordered.end(), by_key);
+    auto cloud = std::make_shared<PointCloud>();
+    cloud->reserve(ordered.size());
+    auto live = ordered.begin();
+    for (const auto * voxel : ordered) {
+      const auto & value = voxel->second;
+      if (value.count == 0) {
+        voxels.erase(voxel->first);
+        continue;
+      }
+      *live++ = voxel;
+      if constexpr (keep_first) {
+        const auto & p = value.point;
+        cloud->emplace_back(p.x, p.y, p.z, p.intensity);
+      } else {
+        cloud->push_back(value.centroid());
+      }
+    }
+    ordered.erase(live, ordered.end());
+    return cloud;
+  }
+
+  struct Bucket;
+  struct Insertion
+  {
+    Bucket * bucket;
+    std::uint8_t index;
+    std::optional<Observation> overwritten;
+  };
+
+  struct Bucket
+  {
+    std::span<const Observation> points() const {return {storage.get(), count};}
+
+    void insert(
+      const Observation & sample, std::size_t capacity,
+      std::vector<Insertion> * undo)
+    {
+      if (count == capacity) {
+        if (undo) {
+          undo->push_back({this, next, storage[next]});
+        }
+        storage[next] = sample;
+        next = (next + 1) % capacity;
+        return;
+      }
+      constexpr std::size_t allocation_step = 4;
+      if (count % allocation_step == 0) {
+        auto expanded = std::make_unique_for_overwrite<Observation[]>(
+          std::min(capacity, count + allocation_step));
+        std::ranges::copy(points(), expanded.get());
+        storage = std::move(expanded);
+      }
+      if (undo) {
+        undo->push_back({this, count, std::nullopt});
+      }
+      storage[count++] = sample;
+    }
+
+    std::unique_ptr<Observation[]> storage;
+    std::uint8_t count{};
+    std::uint8_t next{};
+  };
+
+  Observation first_observation(const VoxelKey & id, const Observation & point)
+  {
+    constexpr std::size_t bucket_size = 64;
+    static_assert(bucket_size <= std::numeric_limits<std::uint8_t>::max());
+    if (history_.empty()) {
+      history_.resize((history_capacity_ + bucket_size - 1) / bucket_size);
+    }
+    const auto index = boost::hash<VoxelKey>{}(id) % history_.size();
+    auto & bucket = history_[index];
+    for (const auto & stored : bucket.points()) {
+      if (voxel_coordinate(stored.z) == id[0] && voxel_coordinate(stored.y) == id[1] &&
+        voxel_coordinate(stored.x) == id[2])
+      {
+        return stored;
+      }
+    }
+    const auto capacity = std::min(bucket_size, history_capacity_ - index * bucket_size);
+    bucket.insert(point, capacity, committed_ ? &undo_ : nullptr);
+    return point;
+  }
+
+  VoxelKey key(const Observation & point) const
   {
     return {voxel_coordinate(point.z), voxel_coordinate(point.y), voxel_coordinate(point.x)};
   }
@@ -171,9 +342,13 @@ private:
   }
 
   const float inverse_resolution_;
-  std::vector<PointCloudConstPtr> frames_;
-  Voxels voxels_;
-  std::vector<const Voxels::value_type *> ordered_;
+  const std::size_t history_capacity_;
+  std::vector<Bucket> history_;
+  PointCloudConstPtr committed_;
+  std::vector<Insertion> undo_;
+  std::vector<Frame> frames_;
+  Grid<Voxel> centroids_;
+  Grid<Sample> samples_;
 };
 
 MapManager::MapManager(
@@ -181,7 +356,7 @@ MapManager::MapManager(
   bool log_timing, std::function<void()> before_build,
   std::function<std::unique_ptr<Registration>(const PointCloudConstPtr &)> prepare_target,
   std::function<void()> notify_completed, bool build_index, int max_keyframe_history,
-  bool use_incremental_voxel_map)
+  bool use_incremental_voxel_map, int voxel_history_capacity)
 : resolution_(static_cast<float>(resolution)),
   capacity_(keyframe_capacity(max_submap_size)),
   history_capacity_(history_capacity(max_submap_size, max_keyframe_history)),
@@ -193,9 +368,12 @@ MapManager::MapManager(
   notify_completed_(std::move(notify_completed)),
   build_index_(build_index),
   voxel_map_(use_incremental_voxel_map ?
-    std::make_unique<IncrementalVoxelMap>(resolution_) : nullptr),
+    std::make_unique<IncrementalVoxelMap>(resolution_, voxel_history_capacity) : nullptr),
   worker_([this](std::stop_token stop) {run(stop);})
 {
+  if (!use_incremental_voxel_map && voxel_history_capacity != 0) {
+    throw std::invalid_argument("voxel_history_capacity requires use_incremental_voxel_map");
+  }
 }
 
 MapManager::~MapManager()
@@ -235,12 +413,20 @@ std::optional<MapManager::CompletedMap> MapManager::take_local_map()
   return response;
 }
 
-void MapManager::publish(CompletedMap map)
+bool MapManager::update_pending()
 {
-  std::optional<CompletedMap> previous(std::move(map));
+  const std::lock_guard lock(mutex_);
+  return pending_ || building_;
+}
+
+void MapManager::finish(std::optional<CompletedMap> map)
+{
   {
     const std::lock_guard lock(mutex_);
-    previous.swap(completed_);
+    building_ = false;
+    if (map) {
+      map.swap(completed_);
+    }
   }
   if (notify_completed_) {
     notify_completed_();
@@ -260,6 +446,7 @@ void MapManager::run(std::stop_token stop)
         break;
       }
       request.swap(pending_);
+      building_ = true;
       replaced = replaced_count_;
     }
 
@@ -268,7 +455,9 @@ void MapManager::run(std::stop_token stop)
       std::fprintf(stderr, "map_request %lld replaced=%zu pending_ms=%.6f\n",
         stamp, replaced, elapsed_ms(request->requested_at));
     }
-    if (!needs_keyframe(*request)) {
+    const auto reason = keyframe_reason(*request);
+    if (reason == KeyframeReason::None) {
+      finish(std::nullopt);
       continue;
     }
 
@@ -278,10 +467,13 @@ void MapManager::run(std::stop_token stop)
       if (before_build_) {
         before_build_();
       }
-      map = incorporate(*request);
+      map = incorporate(*request, reason);
+      if (map->uses_history) {
+        voxel_map_->commit(map->points);
+      }
     } catch (const std::exception & error) {
       if (voxel_map_) {
-        voxel_map_->clear();
+        voxel_map_->rollback();
       }
       std::fprintf(stderr, "local map failed for %lld: %s\n", stamp, error.what());
     }
@@ -291,11 +483,11 @@ void MapManager::run(std::stop_token stop)
         std::fprintf(stderr, "map_built %lld keyframes=%zu points=%zu build_ms=%.6f\n",
           stamp, map->keyframe_count, map->points->size(), elapsed_ms(started));
       }
-      publish(std::move(*map));
     } else if (request->initial) {
-      publish({request->stamp_ns, {}, request->requested_at,
-        std::min(capacity_, keyframes_.size()), {}, {}});
+      map = CompletedMap{request->stamp_ns, {}, request->requested_at,
+        std::min(capacity_, keyframes_.size()), {}, {}};
     }
+    finish(std::move(map));
   }
 }
 
@@ -309,11 +501,11 @@ PointCloud::Ptr MapManager::downsample(const PointCloudConstPtr & points) const
   return output;
 }
 
-std::vector<PointCloudConstPtr> MapManager::local_map_frames(
-  const PointCloudConstPtr & newest, const Eigen::Matrix4d & map_from_base) const
+std::vector<MapManager::Frame> MapManager::local_map_frames(
+  const Frame & newest, const Eigen::Matrix4d & map_from_base) const
 {
   const auto retained = std::min(capacity_ - 1, keyframes_.size());
-  std::vector<PointCloudConstPtr> frames{newest};
+  std::vector<Frame> frames{newest};
   frames.reserve(retained + 1);
   if (history_capacity_ > capacity_ && retained != 0 && retained < keyframes_.size()) {
     const Eigen::Vector3d position = map_from_base.topRightCorner<3, 1>();
@@ -335,23 +527,37 @@ std::vector<PointCloudConstPtr> MapManager::local_map_frames(
   return frames;
 }
 
-MapManager::CompletedMap MapManager::incorporate(const Request & request)
+MapManager::CompletedMap MapManager::incorporate(const Request & request, KeyframeReason reason)
 {
   const auto scan = downsample(request.points);
-  const auto transformed = std::make_shared<PointCloud>();
-  pcl::transformPointCloud(*scan, *transformed, request.pose);
-  if (transformed->empty()) {
+  if (scan->empty()) {
     throw std::runtime_error("filtered keyframe is empty");
   }
 
+  pcl::transformPointCloud(*scan, *scan, request.pose);
+  auto transformed = std::make_shared<std::vector<Observation>>();
+  transformed->reserve(scan->size());
+  for (const auto & point : *scan) {
+    transformed->push_back({point.x, point.y, point.z, point.intensity});
+  }
   auto frames = local_map_frames(transformed, request.pose);
+  const bool use_history = voxel_map_ && voxel_map_->history_enabled() &&
+    (uses_history_ || reason == KeyframeReason::Translation);
   PointCloudPtr points;
   if (voxel_map_) {
-    points = voxel_map_->update(std::move(frames));
+    points = voxel_map_->update(std::move(frames), use_history, keyframes_);
   } else {
-    auto window = std::make_shared<PointCloud>(*frames.front());
-    for (std::size_t i = 1; i < frames.size(); ++i) {
-      *window += *frames[i];
+    auto window = std::make_shared<PointCloud>();
+    std::size_t count = 0;
+    for (const auto & frame : frames) {
+      count += frame->size();
+    }
+    window->reserve(count);
+    for (const auto & frame : frames) {
+      for (const auto & p : *frame) {
+        window->emplace_back(p.x, p.y, p.z, p.intensity);
+        window->is_dense = window->is_dense && pcl::isFinite(window->back());
+      }
     }
     points = downsample(window);
   }
@@ -360,10 +566,9 @@ MapManager::CompletedMap MapManager::incorporate(const Request & request)
   }
   const auto index_start = Clock::now();
   auto registration = prepare_target_ ? prepare_target_(points) : nullptr;
-  std::unique_ptr<pcl::KdTreeFLANN<PointType>> index;
+  std::unique_ptr<lio::PointToPlaneIndex> index;
   if (build_index_) {
-    index = std::make_unique<pcl::KdTreeFLANN<PointType>>();
-    index->setInputCloud(points);
+    index = std::make_unique<lio::PointToPlaneIndex>(points);
   }
   if (log_timing_) {
     std::fprintf(stderr, "map_index %lld index_ms=%.6f\n",
@@ -374,12 +579,13 @@ MapManager::CompletedMap MapManager::incorporate(const Request & request)
   if (keyframes_.size() > history_capacity_) {
     keyframes_.pop_front();
   }
+  uses_history_ = use_history;
   return {request.stamp_ns, std::move(points), request.requested_at,
     std::min(capacity_, keyframes_.size()),
-    std::move(registration), std::move(index)};
+    std::move(registration), std::move(index), uses_history_};
 }
 
-bool MapManager::needs_keyframe(const Request & request) const
+MapManager::KeyframeReason MapManager::keyframe_reason(const Request & request) const
 {
   const auto & pose = request.pose;
   const Eigen::Vector3d position = pose.topRightCorner<3, 1>();
@@ -395,14 +601,20 @@ bool MapManager::needs_keyframe(const Request & request) const
     }
   }
   if (nearest == nullptr) {
-    return true;
+    return KeyframeReason::Initial;
   }
-  const auto displacement = position - nearest->pose.topRightCorner<3, 1>();
+  const double distance = (position - nearest->pose.topRightCorner<3, 1>()).norm();
   if (request.require_translation) {
     // Matched-only keyframes must retain overlap while extending existing surfaces.
-    return displacement.norm() > resolution_;
+    return distance > resolution_ ? KeyframeReason::Translation : KeyframeReason::None;
+  }
+  if (distance > translation_threshold_ && distance > 0.0) {
+    return KeyframeReason::Translation;
   }
   const Eigen::AngleAxisd rotation(
     nearest->pose.topLeftCorner<3, 3>().transpose() * pose.topLeftCorner<3, 3>());
-  return displacement.norm() > translation_threshold_ || rotation.angle() > rotation_threshold_;
+  if (distance > translation_threshold_ || rotation.angle() > rotation_threshold_) {
+    return KeyframeReason::Rotation;
+  }
+  return KeyframeReason::None;
 }
