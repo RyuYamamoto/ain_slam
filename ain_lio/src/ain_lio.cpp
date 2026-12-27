@@ -593,6 +593,7 @@ public:
     std::function<void()> notify_work)
   : inputs(config.max_imu_gap),
     gravity_(config.gravity),
+    compensate_imu_rotation_(config.compensate_imu_rotation),
     max_pose_correction_translation_(config.max_pose_correction_translation),
     max_pose_correction_rotation_(config.max_pose_correction_rotation),
     smoother_type_(config.smoother_type),
@@ -686,7 +687,8 @@ public:
       }
       predicted_map_from_base.topRightCorner<3, 1>() += displacement;
       lio::deskew_initial(
-        scan->points, scan->imu, gravity_, predicted_map_from_base, estimator_->bias(), velocity);
+        scan->points, scan->imu, gravity_, predicted_map_from_base, estimator_->bias(), velocity,
+        compensate_imu_rotation_);
     } else {
       predicted_map_from_base = estimator_->prepare_scan(scan->points, scan->imu, scan->wheel_travel);
     }
@@ -749,7 +751,8 @@ public:
       if (!point_to_plane) {
         const auto bias = estimator_->bias();
         const Eigen::Vector3d velocity = estimator_->velocity();
-        estimator_.emplace(gravity_, smoother_type_);
+        estimator_.emplace(gravity_, smoother_type_, lio::FixedLagEstimator::default_lag,
+          compensate_imu_rotation_);
         estimator_->initialize(stamp, *matched_map_from_base, bias, 0.1, 1.0, velocity);
       }
       map_from_base = *matched_map_from_base;
@@ -1007,7 +1010,8 @@ private:
       map_from_base = initial_pose_->pose;
     }
 
-    lio::deskew_initial(scan.points, scan.imu, gravity_, map_from_base, calibration_.bias());
+    lio::deskew_initial(scan.points, scan.imu, gravity_, map_from_base, calibration_.bias(),
+      Eigen::Vector3d::Zero(), compensate_imu_rotation_);
     maps_.add_map_points(
       std::move(scan.points.raw_points), map_from_base, scan.points.stamp_ns, true);
     initial_scan_ = InitialScan{scan.points.stamp_ns, map_from_base};
@@ -1034,7 +1038,8 @@ private:
       state_stamp_ = lio::seconds(initial_scan_->stamp_ns);
       last_lidar_stamp_ = *state_stamp_;
       last_map_from_base_ = initial_scan_->map_from_base;
-      estimator_.emplace(gravity_, smoother_type_);
+      estimator_.emplace(gravity_, smoother_type_, lio::FixedLagEstimator::default_lag,
+        compensate_imu_rotation_);
       estimator_->initialize(*state_stamp_, last_map_from_base_, calibration_.bias());
       initial_scan_.reset();
       initial_pose_.reset();
@@ -1068,6 +1073,7 @@ private:
   }
 
   double gravity_;
+  bool compensate_imu_rotation_;
   double max_pose_correction_translation_;
   double max_pose_correction_rotation_;
   SmootherType smoother_type_;

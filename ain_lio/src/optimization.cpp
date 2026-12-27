@@ -139,11 +139,18 @@ auto integration_parameters(const double gravity)
 
 void integrate_interval(
   gtsam::PreintegratedImuMeasurements & integration,
-  const sensor_type::Imu & previous, const sensor_type::Imu & next)
+  const sensor_type::Imu & previous, const sensor_type::Imu & next, bool compensate_imu_rotation)
 {
-  integration.integrateMeasurement(
-    0.5 * (previous.linear_acceleration + next.linear_acceleration),
-    0.5 * (previous.angular_velocity + next.angular_velocity), next.stamp - previous.stamp);
+  const auto dt = next.stamp - previous.stamp;
+  const gtsam::Vector3 omega = 0.5 * (previous.angular_velocity + next.angular_velocity);
+  gtsam::Vector3 acceleration = (previous.linear_acceleration + next.linear_acceleration) * 0.5;
+  if (compensate_imu_rotation) {
+    const auto & bias = integration.biasHat();
+    const auto relative = gtsam::Rot3::Expmap(dt * bias.correctGyroscope(omega));
+    const auto end = relative.rotate(bias.correctAccelerometer(next.linear_acceleration));
+    acceleration = 0.5 * (previous.linear_acceleration + end + bias.accelerometer());
+  }
+  integration.integrateMeasurement(acceleration, omega, dt);
 }
 
 Sophus::SE3d pose_from_nav_state(const gtsam::NavState & state)
@@ -154,13 +161,13 @@ Sophus::SE3d pose_from_nav_state(const gtsam::NavState & state)
 void extend_trajectory(
   gtsam::PreintegratedImuMeasurements & integration, const gtsam::NavState & state,
   const gtsam::imuBias::ConstantBias & bias, std::span<const sensor_type::Imu> imu,
-  std::vector<PoseAtTime> & trajectory)
+  std::vector<PoseAtTime> & trajectory, bool compensate_imu_rotation)
 {
   if (imu.empty()) {
     return;
   }
   for (auto previous = imu.begin(), next = previous + 1; next != imu.end(); ++previous, ++next) {
-    integrate_interval(integration, *previous, *next);
+    integrate_interval(integration, *previous, *next, compensate_imu_rotation);
     trajectory.push_back({next->stamp, pose_from_nav_state(integration.predict(state, bias))});
   }
 }
@@ -232,7 +239,7 @@ struct FixedLagEstimator::TightlyCoupled
 void deskew_initial(
   sensor_type::Lidar & scan, const std::span<const sensor_type::Imu> imu, const double gravity,
   const Eigen::Matrix4d & pose, const gtsam::imuBias::ConstantBias & bias,
-  const Eigen::Vector3d & velocity)
+  const Eigen::Vector3d & velocity, bool compensate_imu_rotation)
 {
   const auto stamp = seconds(scan.stamp_ns);
   const auto start = std::ranges::lower_bound(imu, stamp, {}, &sensor_type::Imu::stamp);
@@ -242,7 +249,7 @@ void deskew_initial(
   gtsam::PreintegratedImuMeasurements integration(params, bias);
   if (start != imu.begin()) {
     for (auto sample = imu.begin(); sample != start; ++sample) {
-      integrate_interval(integration, *sample, *std::next(sample));
+      integrate_interval(integration, *sample, *std::next(sample), compensate_imu_rotation);
     }
     const double dt = integration.deltaTij();
     const auto rotation = reference.rotation() * integration.deltaRij().inverse();
@@ -254,14 +261,14 @@ void deskew_initial(
     integration.resetIntegration();
   }
   std::vector<PoseAtTime> trajectory{{imu.front().stamp, pose_from_nav_state(state)}};
-  extend_trajectory(integration, state, bias, imu, trajectory);
+  extend_trajectory(integration, state, bias, imu, trajectory, compensate_imu_rotation);
   deskew(scan, trajectory[start - imu.begin()].pose, trajectory);
 }
 
 FixedLagEstimator::FixedLagEstimator(
-  const double gravity, const AinLio::SmootherType type, const double lag)
+  const double gravity, const AinLio::SmootherType type, const double lag, bool compensate_imu_rotation)
 : smoother_(std::make_unique<gtsam::IncrementalFixedLagSmoother>(lag, smoother_parameters())),
-  integration_(integration_parameters(gravity))
+  integration_(integration_parameters(gravity)), compensate_imu_rotation_(compensate_imu_rotation)
 {
   if (type != AinLio::SmootherType::FactorGraph) {
     tightly_coupled_ = std::make_unique<TightlyCoupled>(type, lag);
@@ -317,7 +324,7 @@ Eigen::Matrix4d FixedLagEstimator::prepare_scan(
       trajectory.push_back({
         previous.stamp, pose_from_nav_state(integration_.predict(estimate_, bias_))});
     }
-    integrate_interval(integration_, previous, *next);
+    integrate_interval(integration_, previous, *next, compensate_imu_rotation_);
   }
   prediction_ = integration_.predict(estimate_, bias_);
   auto association_origin = estimate_;
@@ -338,7 +345,8 @@ Eigen::Matrix4d FixedLagEstimator::prepare_scan(
     trajectory.push_back({stamp, map_from_base});
     auto lookahead = integration_;
     const auto tail = std::max(after_first, boundary) - 1;
-    extend_trajectory(lookahead, association_origin, bias_, imu.last(imu.end() - tail), trajectory);
+    extend_trajectory(lookahead, association_origin, bias_, imu.last(imu.end() - tail), trajectory,
+      compensate_imu_rotation_);
     deskew(points, map_from_base, trajectory);
   }
   return prediction_.pose().matrix();

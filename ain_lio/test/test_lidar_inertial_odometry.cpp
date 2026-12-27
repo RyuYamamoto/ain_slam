@@ -508,7 +508,7 @@ TEST(Deskew, UsesTheHeaderAttitudeForTranslatingPointsDuringATurn)
   sensor_type::Lidar scan{100000000, {-0.1, 0.0}, points()};
   Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
   pose.topLeftCorner<3, 3>() = Eigen::AngleAxisd(0.5, gyro).toRotationMatrix();
-  lio::deskew_initial(scan, imu, gravity, pose, {}, Eigen::Vector3d::UnitX());
+  lio::deskew_initial(scan, imu, gravity, pose, {}, Eigen::Vector3d::UnitX(), true);
   EXPECT_NEAR((*scan.raw_points)[0].x, 2.0 * std::cos(0.1) - 0.1 * std::cos(0.5), 1e-6);
   EXPECT_NEAR((*scan.raw_points)[0].y, -2.0 * std::sin(0.1) + 0.1 * std::sin(0.5), 1e-6);
   EXPECT_FLOAT_EQ((*scan.raw_points)[1].x, 3.0f);
@@ -1090,6 +1090,23 @@ TEST(FixedLagEstimator, CanRestartWithNonzeroVelocity)
     sensor_type::Imu{0.1, acceleration, zero}};
   sensor_type::Lidar scan{100000000, {}, points()};
   EXPECT_NEAR(estimator.prepare_scan(scan, imu)(0, 3), 0.2, 1e-12);
+}
+
+TEST(FixedLagEstimator, AStationaryImuTiltingAboutItsOriginDoesNotTranslate)
+{
+  constexpr double gravity = 9.80665;
+  const gtsam::Vector3 up(0., 0., gravity);
+  const gtsam::Vector3 rate(1., 0., 0.);
+  const gtsam::imuBias::ConstantBias bias({.02, -.03, .04}, {.01, .02, -.01});
+  lio::FixedLagEstimator estimator(gravity, AinLio::SmootherType::FixedLag, 5.0, true);
+  estimator.initialize(0., Eigen::Matrix4d::Identity(), bias);
+  const auto turn = gtsam::Rot3::Expmap(.01 * rate);
+  const std::array imu{
+    sensor_type::Imu{0., up + bias.accelerometer(), rate + bias.gyroscope()},
+    sensor_type::Imu{.01, turn.unrotate(up) + bias.accelerometer(), rate + bias.gyroscope()}};
+  sensor_type::Lidar scan{10000000, {}, points()};
+  const auto predicted = estimator.prepare_scan(scan, imu);
+  EXPECT_LT(predicted.topRightCorner(3, 1).norm(), 1e-12);
 }
 
 namespace
