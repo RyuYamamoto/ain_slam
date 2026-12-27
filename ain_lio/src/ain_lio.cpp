@@ -7,6 +7,7 @@
 #include <fast_gicp/gicp/impl/fast_gicp_impl.hpp>
 #include <pcl/filters/crop_box.h>
 #include <pcl/filters/voxel_grid.h>
+#include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 
 #include <Eigen/Eigenvalues>
@@ -551,22 +552,33 @@ void deskew(
     relative.push_back({knot.stamp, inverse * knot.pose});
   }
   const auto start = seconds(scan.stamp_ns);
-  tbb::parallel_for(std::size_t{0}, scan.time_offsets.size(), [&](std::size_t index) {
-    const double time = start + scan.time_offsets[index];
-    if (time == start) {
-      return;
-    }
-    const auto upper = std::ranges::lower_bound(relative, time, {}, &PoseAtTime::stamp);
-    const auto next = std::clamp(upper, std::next(relative.begin()), std::prev(relative.end()));
-    const auto previous = std::prev(next);
-    const double fraction = std::clamp(
-      (time - previous->stamp) / (next->stamp - previous->stamp), 0.0, 1.0);
-    const auto rotation = previous->pose.unit_quaternion().slerp(fraction, next->pose.unit_quaternion());
-    const Eigen::Vector3d translation =
-      previous->pose.translation() + fraction * (next->pose.translation() - previous->pose.translation());
-    auto position = (*scan.raw_points)[index].getVector3fMap();
-    position = (rotation * position.cast<double>() + translation).cast<float>();
-  });
+  tbb::parallel_for(
+    tbb::blocked_range<std::size_t>(0, scan.time_offsets.size(), 512),
+    [&](const tbb::blocked_range<std::size_t> & range) {
+      auto index = range.begin();
+      while (index < range.end()) {
+        const auto offset = scan.time_offsets[index];
+        const double time = start + offset;
+        if (time == start) {
+          ++index;
+          continue;
+        }
+        const auto upper = std::ranges::lower_bound(relative, time, {}, &PoseAtTime::stamp);
+        const auto next = std::clamp(upper, std::next(relative.begin()), std::prev(relative.end()));
+        const auto previous = std::prev(next);
+        const double fraction = std::clamp(
+          (time - previous->stamp) / (next->stamp - previous->stamp), 0.0, 1.0);
+        const auto rotation = previous->pose.unit_quaternion().slerp(
+          fraction, next->pose.unit_quaternion());
+        const Eigen::Vector3d translation =
+          previous->pose.translation() +
+          fraction * (next->pose.translation() - previous->pose.translation());
+        do {
+          auto position = (*scan.raw_points)[index++].getVector3fMap();
+          position = (rotation * position.cast<double>() + translation).cast<float>();
+        } while (index < range.end() && scan.time_offsets[index] == offset);
+      }
+    });
 }
 
 std::unique_ptr<MapManager::Registration> prepare_registration(

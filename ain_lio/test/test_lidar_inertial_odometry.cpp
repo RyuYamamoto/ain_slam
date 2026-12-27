@@ -529,6 +529,30 @@ TEST(Deskew, UsesImuTranslationAndRotationAtUnorderedPointTimes)
   EXPECT_NEAR((*scan.raw_points)[2].x, 0.5 + std::sqrt(8.0), 1e-6);
 }
 
+TEST(Deskew, PreservesPointOrderAcrossRepeatedTimesAndBlockBoundaries)
+{
+  auto cloud = std::make_unique<PointCloud>();
+  std::vector<double> offsets(2051, 0.25);
+  offsets[0] = -0.25;
+  offsets[1] = -0.25;
+  offsets[1024] = 0.0;
+  offsets[1025] = 0.0;
+  offsets.back() = -0.25;
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    cloud->emplace_back(static_cast<float>(i), 1.f, 0.f, static_cast<float>(i));
+  }
+  sensor_type::Lidar scan{1000000000, std::move(offsets), std::move(cloud)};
+  const std::array trajectory{
+    lio::PoseAtTime{0.5, Sophus::SE3d(Eigen::Quaterniond::Identity(), -Eigen::Vector3d::UnitX())},
+    lio::PoseAtTime{1.5, Sophus::SE3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d::UnitX())}};
+  lio::deskew(scan, Sophus::SE3d(), trajectory);
+  for (std::size_t i = 0; i < scan.time_offsets.size(); ++i) {
+    const auto & point = (*scan.raw_points)[i];
+    EXPECT_EQ(point.x, static_cast<float>(i + 2.0 * scan.time_offsets[i]));
+    EXPECT_EQ(point.intensity, static_cast<float>(i));
+  }
+}
+
 TEST(Deskew, AnchorsInitialVelocityAtTheScanStampForEarlierAndLaterPoints)
 {
   constexpr double gravity = 9.80665;
