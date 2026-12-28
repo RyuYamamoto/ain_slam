@@ -196,6 +196,50 @@ PointToPlaneObservation match_point_to_plane(
   return observation;
 }
 
+std::optional<gtsam::Pose3> PointToPlaneObservation::reassociation_pose() const
+{
+  if (rank() != 6) {
+    return std::nullopt;
+  }
+  gtsam::Matrix66 information = gtsam::Matrix66::Zero();
+  gtsam::Vector6 gradient = gtsam::Vector6::Zero();
+  const auto rotation = reference.rotation().matrix();
+  const auto translation = reference.translation();
+  double cost = 0.0;
+  for (const auto & residual : residuals) {
+    const auto normal = reference.rotation().unrotate(residual.normal);
+    gtsam::Vector6 jacobian;
+    jacobian << residual.point.cross(normal), normal;
+    const double error = residual.normal.dot(
+      rotation * residual.point + translation - residual.center);
+    const double weight = residual.weight * residual.weight;
+    information.noalias() += weight * jacobian * jacobian.transpose();
+    gradient.noalias() += weight * error * jacobian;
+    cost += weight * error * error;
+  }
+  const auto decomposition = information.ldlt();
+  if (decomposition.info() != Eigen::Success || !decomposition.isPositive()) {
+    return std::nullopt;
+  }
+  const gtsam::Vector6 step = decomposition.solve(-gradient);
+  if (!step.allFinite()) {
+    return std::nullopt;
+  }
+  const auto pose = reference.retract(step);
+  const auto trial_rotation = pose.rotation().matrix();
+  const auto trial_translation = pose.translation();
+  double trial_cost = 0.0;
+  for (const auto & residual : residuals) {
+    const double error = residual.normal.dot(
+      trial_rotation * residual.point + trial_translation - residual.center);
+    trial_cost += residual.weight * residual.weight * error * error;
+  }
+  if (!(trial_cost < cost)) {
+    return std::nullopt;
+  }
+  return pose;
+}
+
 void PointToPlaneObservation::restrict_directions(const gtsam::Pose3 & pose)
 {
   gtsam::Matrix66 point_projection = directions * directions.transpose();
