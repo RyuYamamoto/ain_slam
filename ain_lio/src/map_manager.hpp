@@ -34,6 +34,7 @@ public:
     std::size_t keyframe_count;
     std::unique_ptr<Registration> registration;
     std::unique_ptr<const pcl::KdTreeFLANN<PointType>> index;
+    bool uses_history{};
   };
 
   MapManager(
@@ -42,7 +43,8 @@ public:
     std::function<void()> before_build = {},
     std::function<std::unique_ptr<Registration>(const PointCloudConstPtr &)> prepare_target = {},
     std::function<void()> notify_completed = {}, bool build_index = false,
-    int max_keyframe_history = 0, bool use_incremental_voxel_map = false);
+    int max_keyframe_history = 0, bool use_incremental_voxel_map = false,
+    int voxel_history_capacity = 0);
   ~MapManager();
 
   void add_map_points(
@@ -72,8 +74,9 @@ private:
 
   void run(std::stop_token stop);
   void finish(std::optional<CompletedMap> map);
-  CompletedMap incorporate(const Request & request);
-  bool needs_keyframe(const Request & request) const;
+  enum class KeyframeReason {None, Initial, Translation, Rotation};
+  CompletedMap incorporate(const Request & request, KeyframeReason reason);
+  KeyframeReason keyframe_reason(const Request & request) const;
   std::vector<PointCloudConstPtr> local_map_frames(
     const PointCloudConstPtr & newest, const Eigen::Matrix4d & map_from_base) const;
   PointCloud::Ptr downsample(const PointCloudConstPtr & points) const;
@@ -89,6 +92,7 @@ private:
   const std::function<void()> notify_completed_;
   const bool build_index_;
   std::unique_ptr<IncrementalVoxelMap> voxel_map_;
+  bool uses_history_{};
   std::deque<Keyframe> keyframes_;
   std::mutex mutex_;
   std::condition_variable_any condition_;

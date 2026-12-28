@@ -1,6 +1,8 @@
 <launch>
   <arg name="rviz" default="true"/>
   <arg name="use_local_coordinates" default="true"/>
+  <arg name="voxel_history_capacity" default="0"
+       description="Maximum historical voxel samples for the incremental map. An explicit YAML value takes precedence."/>
   <arg name="lio_config_path" default="$(find-pkg-share ain_lio)/config/lidar_inertial_odometry.params.yaml"/>
 
   <node pkg="ain_lio" exec="lidar_inertial_odometry_node" name="lidar_inertial_odometry" output="screen" >
@@ -9,6 +11,7 @@
     <param name="use_local_coordinates" value="$(var use_local_coordinates)"/>
     <!-- <remap from="points_raw" to="/os1_cloud_node/points"/> -->
     <!-- <remap from="imu_raw" to="/os1_cloud_node/imu"/> -->
+    <param name="voxel_history_capacity" value="$(var voxel_history_capacity)"/>
     <param from="$(var lio_config_path)"/>
   </node>
 
