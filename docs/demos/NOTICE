@@ -1,11 +1,22 @@
-newer-college.* and slam-newer-college.*
+newer-college.*, newer-college-camera.* and slam-newer-college.*
   Visualizations of the Oxford Robotics Institute's Newer College Dataset
   https://ori-drs.github.io/newer-college-dataset/
   CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/)
 
+  newer-college-camera.* and newer-college.* use different excerpts
+  from the left infrared camera. Both pair them with offline renders
+  of a filtered LiDAR map colored by height. newer-college.* ends
+  with an overview of the estimated trajectory.
+  https://github.com/RyuYamamoto/ain_slam/commit/2c3871b8b10366f52629e2d338d6151c66d1d488
+
 long-corridor.*
   CMU AirLab, SubT-MRS Long Corridor
   https://superodometry.com/datasets#downloads
+  CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+
+  Six rectified RGB camera excerpts are paired with offline renders
+  of local LiDAR scans accumulated along the estimated trajectory.
+  The overview omits the ceiling to show the corridor layout.
 
 aggressive-spin.*
   UCLA VECTR Lab, DLIO test data
