@@ -519,7 +519,8 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
     return;
   }
 
-  PointCloud cloud;
+  scan.raw_points = std::make_unique<PointCloud>();
+  auto & cloud = *scan.raw_points;
   pcl::fromROSMsg(msg, cloud);
   if (cloud.empty() || (!scan.time_offsets.empty() && cloud.size() != scan.time_offsets.size())) {
     RCLCPP_WARN_THROTTLE(
@@ -527,8 +528,7 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
     return;
   }
 
-  scan.raw_points = std::make_unique<PointCloud>();
-  pcl::transformPointCloud(cloud, *scan.raw_points, transform->matrix().cast<float>().eval());
+  pcl::transformPointCloud(cloud, cloud, transform->matrix().cast<float>().eval());
   const auto accepted = std::chrono::steady_clock::now();
   RCLCPP_DEBUG(
     get_logger(), "scan_received %lld conversion_ms=%.6f received_ns=%lld steady_ns=%lld",

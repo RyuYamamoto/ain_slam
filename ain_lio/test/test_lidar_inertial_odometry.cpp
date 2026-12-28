@@ -1136,6 +1136,22 @@ TEST(MapManagerTest, IncrementalMapMatchesRebuiltCentroids)
   EXPECT_FLOAT_EQ(original->front().x, -0.05f);
 }
 
+TEST(MapManagerTest, RebuiltMapMarksNonFinitePointsWhenTheGridExceedsTheIndexRange)
+{
+  auto scan = std::make_shared<PointCloud>();
+  scan->emplace_back(0.f, 0.f, 0.f, 1.f);
+  scan->emplace_back(65536.f, 65536.f, 1.f, 2.f);
+  scan->emplace_back(std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f, 3.f);
+  scan->is_dense = false;
+  MapManager map(1., 2, 0.5, 0.1, false);
+  map.add_map_points(scan, Eigen::Matrix4d::Identity(), 1, true);
+  const auto result = wait_for_map(map);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(result->points->size(), scan->size());
+  EXPECT_FALSE(result->points->is_dense);
+  EXPECT_TRUE(std::isnan(result->points->back().x));
+}
+
 TEST(MapManagerTest, IncrementalMapExpiresNonFiniteIntensitiesAcrossWideVoxels)
 {
   const auto finite = std::make_shared<PointCloud>();
