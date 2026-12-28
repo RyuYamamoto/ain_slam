@@ -43,6 +43,7 @@
 
     # IMU
     gravity: 9.80665
+    compensate_imu_rotation: false
     imu_calibration_time: 1.0
     imu_calibration_max_angular_velocity: 0.12 # rad/s
     imu_calibration_max_acceleration_deviation: 0.75 # m/s^2

@@ -66,7 +66,9 @@ AinLio::LioConfig odometry_config(
     .point_to_plane_balance_support = node.declare_parameter<bool>(
       "point_to_plane_balance_support", defaults.point_to_plane_balance_support),
     .use_parallel_wall_heading = node.declare_parameter<bool>(
-      "use_parallel_wall_heading", defaults.use_parallel_wall_heading)};
+      "use_parallel_wall_heading", defaults.use_parallel_wall_heading),
+    .compensate_imu_rotation = node.declare_parameter<bool>(
+      "compensate_imu_rotation", defaults.compensate_imu_rotation)};
 }
 
 Eigen::Vector4f crop_bound(rclcpp::Node & node, const std::string & prefix)

@@ -102,7 +102,7 @@ void deskew(
 void deskew_initial(
   sensor_type::Lidar & scan, std::span<const sensor_type::Imu> imu, double gravity,
   const Eigen::Matrix4d & pose, const gtsam::imuBias::ConstantBias & bias,
-  const Eigen::Vector3d & velocity = Eigen::Vector3d::Zero());
+  const Eigen::Vector3d & velocity = Eigen::Vector3d::Zero(), bool compensate_imu_rotation = false);
 PoseCovariance pose_covariance_in_map(
   const PoseCovariance & local, const Eigen::Matrix3d & rotation);
 
@@ -128,10 +128,11 @@ std::unique_ptr<MapManager::Registration> prepare_registration(
 class FixedLagEstimator
 {
 public:
+  static constexpr double default_lag = 5.0;
   explicit FixedLagEstimator(
     double gravity,
     AinLio::SmootherType type = AinLio::SmootherType::FactorGraph,
-    double lag = 5.0);
+    double lag = default_lag, bool compensate_imu_rotation = false);
   ~FixedLagEstimator();
 
   void initialize(
@@ -168,6 +169,7 @@ private:
   std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;
   std::unique_ptr<TightlyCoupled> tightly_coupled_;
   gtsam::PreintegratedImuMeasurements integration_;
+  bool compensate_imu_rotation_;
   gtsam::NavState estimate_;
   gtsam::imuBias::ConstantBias bias_;
   gtsam::NavState prediction_;

@@ -46,6 +46,7 @@ public:
     double point_to_plane_min_information_ratio{0.1};
     bool point_to_plane_balance_support{false};
     bool use_parallel_wall_heading{false};
+    bool compensate_imu_rotation{false};
   };
 
   struct Result
