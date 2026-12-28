@@ -8,9 +8,7 @@
 
     smoother_type: Fixed Lag
     point_to_plane_min_information: 1.0
-    point_to_plane_min_information_ratio: 0.1
     point_to_plane_balance_support: false
-    use_parallel_wall_heading: false
 
     # Points Pre Processing
     scan_voxel_size: 0.25

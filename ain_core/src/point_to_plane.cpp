@@ -34,12 +34,13 @@ gtsam::Pose3 project_pose(
   return evaluated;
 }
 
-gtsam::Matrix66 remove_yaw(const gtsam::Matrix66 & projection, const gtsam::Rot3 & rotation)
+gtsam::Vector6 remove_yaw(gtsam::Matrix66 & projection, const gtsam::Rot3 & rotation)
 {
   gtsam::Vector6 yaw = gtsam::Vector6::Zero();
   yaw.head<3>() = rotation.unrotate(gtsam::Vector3::UnitZ());
   const gtsam::Vector6 observed = (projection * yaw).normalized();
-  return projection - observed * observed.transpose();
+  projection.noalias() -= observed * observed.transpose();
+  return observed;
 }
 
 gtsam::Matrix information_directions(
@@ -197,9 +198,10 @@ PointToPlaneObservation match_point_to_plane(
 
 void PointToPlaneObservation::restrict_directions(const gtsam::Pose3 & pose)
 {
-  const gtsam::Matrix66 projection = directions * directions.transpose();
-  const gtsam::Matrix66 point_projection =
-    wall_heading ? remove_yaw(projection, reference.rotation()) : projection;
+  gtsam::Matrix66 point_projection = directions * directions.transpose();
+  if (wall_heading) {
+    remove_yaw(point_projection, reference.rotation());
+  }
   gtsam::Matrix66 chart;
   const auto evaluated = reference.retract(
     point_projection * reference.localCoordinates(pose), boost::none, chart);
@@ -231,12 +233,6 @@ PointToPlaneFactor::PointToPlaneFactor(gtsam::Key key, const PointToPlaneObserva
   projection_(observation.directions * observation.directions.transpose()),
   wall_heading_(observation.wall_heading)
 {
-  if (wall_heading_) {
-    if (observation.rank() < 6) {
-      wall_projection_ = projection_;
-    }
-    projection_ = remove_yaw(projection_, reference_.rotation());
-  }
   gtsam::Matrix coefficients(observation.residuals.size(), 13);
   for (Eigen::Index row = 0; row < coefficients.rows(); ++row) {
     const auto & residual = observation.residuals[row];
@@ -249,6 +245,29 @@ PointToPlaneFactor::PointToPlaneFactor(gtsam::Key key, const PointToPlaneObserva
   }
   coefficients_ = Eigen::HouseholderQR<gtsam::Matrix>(coefficients).matrixQR()
     .topRows(std::min<Eigen::Index>(coefficients.rows(), 13)).triangularView<Eigen::Upper>();
+  if (wall_heading_) {
+    if (observation.rank() < 6) {
+      wall_projection_ = projection_;
+    }
+    const auto yaw = remove_yaw(projection_, reference_.rotation());
+    const auto rotation = reference_.rotation().matrix();
+    const gtsam::Matrix33 change = rotation * gtsam::skewSymmetric(yaw.head<3>());
+    Eigen::Matrix<double, 13, 1> tangent;
+    tangent << Eigen::Map<const Eigen::Matrix<double, 9, 1>>(change.data()),
+      rotation * yaw.tail<3>(), 0.0;
+    const gtsam::Vector heading = coefficients_ * tangent;
+    const gtsam::Vector lateral = coefficients_.middleCols<3>(9) * wall_heading_->normal_in_map;
+    if (heading.squaredNorm() > 0.0 && lateral.squaredNorm() > 0.0) {
+      // A map yaw mismatch can mimic a lateral shift when returns lie mostly ahead of the sensor.
+      const gtsam::Vector independent =
+        lateral - heading.dot(lateral) * heading / heading.squaredNorm();
+      const double scale = independent.squaredNorm() > 1e-12 * lateral.squaredNorm() ?
+        std::sqrt(lateral.squaredNorm() / independent.squaredNorm()) : 0.0;
+      const Eigen::RowVectorXd row =
+        (lateral - scale * independent).transpose() * coefficients_ / lateral.squaredNorm();
+      coefficients_.noalias() -= lateral * row;
+    }
+  }
 }
 
 gtsam::Matrix PointToPlaneFactor::observed_jacobian(
