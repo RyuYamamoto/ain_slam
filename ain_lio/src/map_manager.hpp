@@ -4,10 +4,10 @@
 #ifndef LIDAR_INERTIAL_ODOMETRY__MAP_MANAGER_HPP_
 #define LIDAR_INERTIAL_ODOMETRY__MAP_MANAGER_HPP_
 
+#include "ain_core/point_to_plane.hpp"
 #include "lidar_inertial_odometry/sensor_type.hpp"
 
 #include <fast_gicp/gicp/fast_vgicp.hpp>
-#include <pcl/kdtree/kdtree_flann.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -33,7 +33,7 @@ public:
     Clock::time_point requested_at;
     std::size_t keyframe_count;
     std::unique_ptr<Registration> registration;
-    std::unique_ptr<const pcl::KdTreeFLANN<PointType>> index;
+    std::unique_ptr<const lio::PointToPlaneIndex> index;
     bool uses_history{};
   };
 
