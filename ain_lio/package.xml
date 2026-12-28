@@ -19,12 +19,15 @@
   <depend>std_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>pcl_conversions</depend>
-  <depend>pcl_ros</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>tf2_eigen</depend>
   <depend>tf2_sensor_msgs</depend>
   <depend>tf2_geometry_msgs</depend>
+  <depend>eigen</depend>
+  <build_depend>libpcl-all-dev</build_depend>
+  <build_export_depend>libpcl-all-dev</build_export_depend>
+  <depend>libtbb-dev</depend>
   <depend>fast_gicp</depend>
   <depend>sophus</depend>
   <depend>gtsam</depend>
