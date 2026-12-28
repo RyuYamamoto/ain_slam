@@ -241,6 +241,7 @@ AinLioNode::AinLioNode(const rclcpp::NodeOptions & options)
   rclcpp::SubscriptionOptions scans;
   rclcpp::SubscriptionOptions imu;
   scans.qos_overriding_options = {rclcpp::QosPolicyKind::Reliability};
+  imu.qos_overriding_options = {rclcpp::QosPolicyKind::Reliability, rclcpp::QosPolicyKind::History};
   scans.callback_group = create_callback_group(exclusive);
   imu.callback_group = create_callback_group(exclusive);
   subscriptions_ = {
@@ -542,7 +543,9 @@ void AinLioNode::callback_imu(const sensor_msgs::msg::Imu & msg)
 
   const auto & a = msg.linear_acceleration;
   const auto & w = msg.angular_velocity;
-  lio_->insert_imu({rclcpp::Time(msg.header.stamp).seconds(),
+  const rclcpp::Time stamp(msg.header.stamp);
+  RCLCPP_DEBUG(get_logger(), "imu_header %lld", static_cast<long long>(stamp.nanoseconds()));
+  lio_->insert_imu({stamp.seconds(),
     transform->linear() * Eigen::Vector3d(a.x, a.y, a.z),
     transform->linear() * Eigen::Vector3d(w.x, w.y, w.z)});
 }

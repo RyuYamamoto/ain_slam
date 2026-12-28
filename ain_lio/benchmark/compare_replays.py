@@ -1,6 +1,7 @@
 import argparse
 from bisect import bisect_left
 from collections import Counter
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from sensor_msgs.msg import Imu
 from tf2_msgs.msg import TFMessage
 
-from replay import SEQUENCES
+from replay import SEQUENCES, imu_topic
 
 
 def read_bag(directory, topics):
@@ -28,6 +29,10 @@ def read_bag(directory, topics):
 def stamp(cdr):
     seconds, nanoseconds = struct.unpack_from("<iI", cdr, 4)
     return seconds * 10**9 + nanoseconds
+
+
+def imu_stamps(dataset, sequence):
+    return [stamp(data) for _, data, _ in read_bag(dataset, [imu_topic(sequence)])]
 
 
 def xyz(message):
@@ -48,7 +53,7 @@ def percentiles(values):
 def inputs(dataset):
     headers, transforms = [], {}
     for topic, data, _ in read_bag(dataset, [
-        "/os1_cloud_node/points", "/robot/lidar", "/tf_static",
+        "/os1_cloud_node/points", "/robot/lidar", "/velodyne_points", "/tf_static",
     ]):
         if topic == "/tf_static":
             for item in deserialize_message(data, TFMessage).transforms:
@@ -129,7 +134,7 @@ def trajectory_metrics(stamps, estimate, truth):
     return result
 
 
-def collect(directory, headers, extrinsic):
+def collect(directory, headers, extrinsic, imu=None):
     log = (directory / "lio.log").read_text()
     run = json.loads((directory / "run.json").read_text())
     accepted, published, timing = {}, {}, {}
@@ -155,12 +160,19 @@ def collect(directory, headers, extrinsic):
                 pending.discard(key)
             backlog.append((key, len(pending)))
     for component, _, fields in re.findall(
-        r"^(scan_timing|map_built|map_adopted|map_index|map_request) (\d+) (.+)$", log, re.M,
+        r"^(scan_timing|estimator_timing|map_built|map_adopted|map_index|map_request) (\d+) (.+)$",
+        log, re.M,
     ):
         for key, value in re.findall(r"(\w+)=([0-9.]+)", fields):
             timing.setdefault(f"{component}.{key}", []).append(float(value))
     publish_ms = {int(key): float(value) for key, value in re.findall(
         r": scan_published (\d+) publish_ms=([\d.]+)", log)}
+    conversion_ms = {int(key): float(value) for key, value in re.findall(
+        r": scan_received (\d+) conversion_ms=([\d.]+)", log)}
+    timing["io.conversion_ms"] = list(conversion_ms.values())
+    timing["io.publish_ms"] = list(publish_ms.values())
+    timing["io.total_ms"] = [conversion_ms[key] + publish_ms[key]
+                             for key in conversion_ms.keys() & publish_ms.keys()]
     totals = []
     for ns, fields in re.findall(r"^scan_timing (\d+) (.+)$", log, re.M):
         if int(ns) in publish_ms:
@@ -228,24 +240,47 @@ def collect(directory, headers, extrinsic):
     expected = set(headers)
     midpoint = (headers[0] + headers[-1]) // 2
     samples = run.pop("samples")
-    complete = (run["player"] == run["lio"] == run["recorder"] == 0 and
-                run["lio_alive_after_drain"] and bool(poses))
+    withheld = set()
     if queue_at_start:
         backlog = [(ns, depth) for ns, depth in queue_at_start if first is not None and ns >= first]
-        pending.difference_update(starts)
-        for stamps in dropped.values():
-            pending.difference_update(stamps)
+        withheld = {int(ns) for ns in re.findall(
+            r"^(?:IMU gap: relocalization failed|IMU-only fixed lag update failed|"
+            r"IMU-only publish interval exceeded) at (\d+)[;:]", log, re.M)}
+        pending.update(starts)
+        pending.difference_update(published)
+        pending.difference_update(withheld)
+    for stamps in dropped.values():
+        pending.difference_update(stamps)
+    missing_inputs = sorted(expected - accepted.keys())
+    is_lio = run.get("package") == "ain_lio"
+    full_lio_run = is_lio and run["duration"] is None
+    imu_received = [int(t) for t in re.findall(r"(?:^|: )imu_header (\d+)$", log, re.M)]
+    imu_match = None
+    if full_lio_run or (imu is not None and imu_received and run["duration"] is None):
+        imu_match = bool(imu_received) and imu_received == imu
+    recording_gaps = sorted(published.keys() - poses.keys())
+    unexpected_poses = sorted((poses.keys() - published.keys()) | (withheld & poses.keys())) if is_lio else []
+    output_not_input = sorted((published.keys() | poses.keys() | covariance.keys()) - expected)
+    duplicates = sum(count - 1 for count in seen.values())
+    complete = (run["player"] == run["lio"] == run["recorder"] == 0 and
+                run["lio_alive_after_drain"] and bool(poses) and not pending and
+                not recording_gaps and not unexpected_poses and
+                "LiDAR buffer full, dropping" not in dropped and
+                not duplicates and not (is_lio and output_not_input) and
+                not (full_lio_run and missing_inputs) and imu_match is not False)
     run.update({
         "complete_replay": complete,
         "input": len(headers), "accepted": len(accepted), "published": len(published),
         "recorded_poses": len(poses), "first": first, "last": max(published, default=None),
-        "input_not_accepted": sorted(expected - accepted.keys()),
+        "input_not_accepted": missing_inputs,
+        "imu_received": len(imu_received) if imu_match is not None or imu_received else None,
+        "imu_stamps_match": imu_match,
         "dropped_inputs": dropped,
         "unpublished_after_initialization": sorted(
             key for key in accepted.keys() - published.keys() if first is not None and key >= first),
-        "recording_gaps": sorted(published.keys() - poses.keys()),
-        "output_not_input": sorted((published.keys() | poses.keys() | covariance.keys()) - expected),
-        "duplicate_recorded_stamps": sum(count - 1 for count in seen.values()),
+        "recording_gaps": recording_gaps, "unexpected_poses": unexpected_poses,
+        "output_not_input": output_not_input,
+        "duplicate_recorded_stamps": duplicates,
         "association_adjustments_ns": percentiles(abs(delta) for delta in adjusted),
         "max_pose_interval_s": max(np.diff(sorted(poses)), default=0) * 1e-9,
         "receive_to_publish_ms": percentiles(latency.values()),
@@ -297,6 +332,57 @@ def coverage(valid, poses):
             "max_consecutive_missing": missing, "eligible": len(valid)}
 
 
+def recovery_intervals(headers, poses):
+    first = min(poses, default=None)
+    start = None
+    gaps = []
+    for ns in headers:
+        if first is None or ns < first:
+            continue
+        if ns not in poses and start is None:
+            start = ns
+        elif ns in poses and start is not None:
+            gaps.append({"first_missing_ns": start, "recovered_ns": ns, "duration_ns": ns - start})
+            start = None
+    if start is not None:
+        gaps.append({"first_missing_ns": start, "recovered_ns": None, "duration_ns": None})
+    return gaps
+
+
+def corridor_errors(stamps, estimates, reference_path):
+    rows = np.loadtxt(reference_path, dtype=str, ndmin=2)
+    times = np.array([int(Decimal(t) * 10**9) for t in rows[:, 0]], dtype=np.int64)
+    if len(times) < 2 or np.any(np.diff(times) <= 0):
+        raise ValueError("the reference trajectory needs increasing timestamps")
+    stamps = np.array([t for t in stamps if times[0] <= t <= times[-1]], dtype=np.int64)
+    if len(stamps) < 3:
+        raise ValueError("insufficient overlap with the corridor reference")
+    xy = rows[:, 1:3].astype(float)
+    truth = np.column_stack([np.interp(stamps - times[0], times - times[0], axis) for axis in xy.T])
+    estimate = np.array([estimates[t][:2] for t in stamps])
+    initial = stamps < stamps[0] + 20 * 10**9
+    a, b = estimate[initial].mean(axis=0), truth[initial].mean(axis=0)
+    cross = (estimate[initial] - a).T @ (truth[initial] - b)
+    # These are the cosine and sine coefficients of the planar alignment objective.
+    strength = np.hypot(np.trace(cross), cross[0, 1] - cross[1, 0])
+    if strength <= np.finfo(float).eps * np.linalg.norm(cross):
+        raise ValueError("initial corridor motion cannot determine heading")
+    u, _, vt = np.linalg.svd(cross)
+    rotation = u @ np.diag([1, np.linalg.det(u @ vt)]) @ vt
+    aligned = (estimate - a) @ rotation + b
+    error = aligned - truth
+    _, _, axes = np.linalg.svd(truth - truth.mean(axis=0), full_matrices=False)
+    metrics = {name: percentiles(np.abs(error @ axis)) for name, axis in zip(
+        ("along_m", "lateral_m"), axes)}
+    metrics["initial_alignment"] = {
+        "samples": int(initial.sum()),
+        "estimate_rms_radius_m": float(np.sqrt(np.mean(np.sum((estimate[initial] - a)**2, axis=1)))),
+        "truth_rms_radius_m": float(np.sqrt(np.mean(np.sum((truth[initial] - b)**2, axis=1)))),
+        "heading_strength_m2": float(strength / initial.sum()),
+    }
+    return metrics, aligned, truth
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("sequence", choices=SEQUENCES)
@@ -306,10 +392,14 @@ def main():
     parser.add_argument("--plot", type=Path)
     parser.add_argument("--initialization-seconds", type=float, default=4.0)
     parser.add_argument("--time-sensitivity", action="store_true")
+    parser.add_argument("--corridor-truth", type=Path)
     args = parser.parse_args()
+    if args.corridor_truth and args.sequence != "subt":
+        parser.error("--corridor-truth requires the subt sequence")
     dataset = args.bags / SEQUENCES[args.sequence][0]
     headers, extrinsic, ground_transform = inputs(dataset)
-    runs = [collect(path, headers, extrinsic) for path in args.runs]
+    imu = imu_stamps(dataset, args.sequence)
+    runs = [collect(path, headers, extrinsic, imu) for path in args.runs]
     start = headers[0] + int(args.initialization_seconds * 1e9)
     comparable = [set(poses) for summary, poses, _, _ in runs if summary["complete_replay"]]
     common = sorted(set.intersection(*comparable)) if comparable else []
@@ -320,13 +410,17 @@ def main():
         threshold, turning = aggressive_stamps(dataset, headers)
         report.update({"angular_speed_p90_rad_s": threshold, "aggressive_stamps_ns": sorted(turning)})
     truth = truth_at(dataset, ((ns, ns) for ns in common), ground_transform) if ground_transform else {}
-    plot = args.plot and len(truth) >= 3
+    plot = args.plot and (len(truth) >= 3 or (args.corridor_truth and len(common) >= 3))
     if plot:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots()
     for directory, (summary, poses, points, latency) in zip(args.runs, runs):
+        if args.corridor_truth and summary["complete_replay"]:
+            summary["corridor"], aligned, g = corridor_errors(common, poses, args.corridor_truth)
+            if plot:
+                ax.plot(aligned[:, 0], aligned[:, 1], label=directory.parent.name, linewidth=0.8)
         if summary["complete_replay"] and len(truth) >= 3:
             t = np.asarray(sorted(truth), dtype=np.int64)
             p = np.asarray([poses[ns] for ns in t])
@@ -349,6 +443,18 @@ def main():
         valid = [ns for ns in headers if ns >= start and
                  (summary["duration"] is None or ns < headers[0] + summary["duration"] * 1e9)]
         summary["coverage"] = coverage(valid, poses)
+        gaps = recovery_intervals(valid, poses)
+        if summary["complete_replay"] and ground_transform and gaps and len(truth) >= 3:
+            recovered = [gap["recovered_ns"] for gap in gaps if gap["recovered_ns"] is not None]
+            references = truth_at(dataset, ((ns, ns) for ns in recovered), ground_transform)
+            rotation, shift = align(np.array([poses[t][:3] for t in truth]),
+                                    np.array([p[:3] for p in truth.values()]))
+            for gap in gaps:
+                t = gap["recovered_ns"]
+                if t in references:
+                    gap["position_error_m"] = float(np.linalg.norm(
+                        rotation.apply(poses[t][:3]) + shift - references[t][:3]))
+        summary["recovery_intervals"] = gaps
         if turning:
             aggressive = [ns for ns in valid if ns in turning]
             summary["aggressive_coverage"] = coverage(aggressive, poses)
