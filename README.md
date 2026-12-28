@@ -2,6 +2,10 @@
 
 LiDAR–inertial odometry and 3D SLAM for ROS 2 Jazzy.
 
+[![Camera footage and a height-colored LiDAR map of the same archway at Newer College](docs/demos/newer-college-camera.gif)](docs/demos/newer-college-camera.mp4)
+
+[Newer College 01 (60 s)](docs/demos/newer-college-camera.mp4) pairs camera footage (left) with a dense LiDAR map colored by height (right). The map was rendered offline from matching viewpoints along the `ain_lio` trajectory. The camera is for comparison only. [Data and license](docs/demos/NOTICE)
+
 ## Build
 
 Put [fast_gicp for ROS 2](https://github.com/RyuYamamoto/fast_gicp/tree/ros2-humble) in the same workspace or source an underlay that provides it. Run the following from the workspace root.
@@ -29,23 +33,25 @@ Set the [sensor topic remaps](ain_lio/launch/lidar_inertial_odometry.launch.xml)
 
 ### Odometry demos
 
+Each one-minute video pairs six camera clips (left) with a height-colored LiDAR map rendered from the same viewpoints (right). The final six seconds show the full estimated trajectory in green. Only LiDAR and IMU data were used for odometry. [Data and licenses](docs/demos/NOTICE)
+
 #### Newer College 01
 
-[![Tracking view and full trajectory of Newer College 01](docs/demos/newer-college.gif)](docs/demos/newer-college.mp4)
+[![Camera and LiDAR views of Newer College, followed by the estimated route](docs/demos/newer-college.gif)](docs/demos/newer-college.mp4)
 
-At 2× input speed, LIO published no pose for 50 scans after initialization.
+In an earlier replay at 2× input speed, LIO published no pose for 50 scans after initialization.
 
 #### SubT-MRS Long Corridor
 
-[![Tracking view and full trajectory of SubT-MRS Long Corridor](docs/demos/long-corridor.gif)](docs/demos/long-corridor.mp4)
+[![Camera and LiDAR views of the corridor, followed by the estimated route](docs/demos/long-corridor.gif)](docs/demos/long-corridor.mp4)
 
 LiDAR constraints are weak along the corridor axis. Fixed Lag uses parallel walls
 to constrain heading by default when both sides are consistently observed and
 agree with the IMU. Set `use_parallel_wall_heading: false` to disable it.
-The demo also retains up to 512 keyframes for revisits, which increases memory use.
+The earlier ROS 2 replay retained up to 512 keyframes for revisits, which increased memory use.
 
 <details>
-<summary>Corridor settings</summary>
+<summary>ROS 2 settings for the earlier corridor replay</summary>
 
 ```yaml
 use_parallel_wall_heading: true
