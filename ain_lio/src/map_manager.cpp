@@ -235,12 +235,20 @@ std::optional<MapManager::CompletedMap> MapManager::take_local_map()
   return response;
 }
 
-void MapManager::publish(CompletedMap map)
+bool MapManager::update_pending()
 {
-  std::optional<CompletedMap> previous(std::move(map));
+  const std::lock_guard lock(mutex_);
+  return pending_ || building_;
+}
+
+void MapManager::finish(std::optional<CompletedMap> map)
+{
   {
     const std::lock_guard lock(mutex_);
-    previous.swap(completed_);
+    building_ = false;
+    if (map) {
+      map.swap(completed_);
+    }
   }
   if (notify_completed_) {
     notify_completed_();
@@ -260,6 +268,7 @@ void MapManager::run(std::stop_token stop)
         break;
       }
       request.swap(pending_);
+      building_ = true;
       replaced = replaced_count_;
     }
 
@@ -269,6 +278,7 @@ void MapManager::run(std::stop_token stop)
         stamp, replaced, elapsed_ms(request->requested_at));
     }
     if (!needs_keyframe(*request)) {
+      finish(std::nullopt);
       continue;
     }
 
@@ -291,11 +301,11 @@ void MapManager::run(std::stop_token stop)
         std::fprintf(stderr, "map_built %lld keyframes=%zu points=%zu build_ms=%.6f\n",
           stamp, map->keyframe_count, map->points->size(), elapsed_ms(started));
       }
-      publish(std::move(*map));
     } else if (request->initial) {
-      publish({request->stamp_ns, {}, request->requested_at,
-        std::min(capacity_, keyframes_.size()), {}, {}});
+      map = CompletedMap{request->stamp_ns, {}, request->requested_at,
+        std::min(capacity_, keyframes_.size()), {}, {}};
     }
+    finish(std::move(map));
   }
 }
 
