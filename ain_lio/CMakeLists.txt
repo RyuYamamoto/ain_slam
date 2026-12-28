@@ -50,6 +50,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_ros REQUIRED)
   ament_add_pytest_test(test_compare_replays test/test_compare_replays.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/benchmark)
+  ament_add_pytest_test(test_heading_transfer test/test_heading_transfer.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/benchmark)
   ament_add_ros_isolated_gtest(test_lidar_inertial_odometry test/test_lidar_inertial_odometry.cpp)
   target_include_directories(test_lidar_inertial_odometry PRIVATE src)
   target_compile_definitions(test_lidar_inertial_odometry PRIVATE
