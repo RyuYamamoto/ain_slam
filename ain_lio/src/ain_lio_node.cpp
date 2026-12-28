@@ -522,12 +522,6 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
   scan.raw_points = std::make_unique<PointCloud>();
   auto & cloud = *scan.raw_points;
   pcl::fromROSMsg(msg, cloud);
-  if (cloud.empty() || (!scan.time_offsets.empty() && cloud.size() != scan.time_offsets.size())) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), steady_clock_, 1000, "Discarding scan: point count does not match input layout");
-    return;
-  }
-
   pcl::transformPointCloud(cloud, cloud, transform->matrix().cast<float>().eval());
   const auto accepted = std::chrono::steady_clock::now();
   RCLCPP_DEBUG(
@@ -538,7 +532,12 @@ void AinLioNode::callback_points(const sensor_msgs::msg::PointCloud2 & msg)
       received.time_since_epoch()).count()),
     static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
       accepted.time_since_epoch()).count()));
-  lio_->insert_points(std::move(scan));
+  try {
+    lio_->insert_points(std::move(scan));
+  } catch (const std::invalid_argument & error) {
+    RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 1000, "Discarding scan: %s", error.what());
+    return;
+  }
   RCLCPP_DEBUG(get_logger(), "accepted %d %u", msg.header.stamp.sec, msg.header.stamp.nanosec);
 }
 
